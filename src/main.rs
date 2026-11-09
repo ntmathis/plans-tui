@@ -1128,7 +1128,7 @@ fn lint_command(plans: &[&Plan], fix: bool) -> Result<()> {
         if apply {
             // Describe the file before the write, for --undo.
             let entry = journal::Entry::from_write(&batch, plan, &plan.status, today, "lint");
-            match lint::fix_file(&plan.rel_path, &plan.slug, &plan.path, today, &plan.status) {
+            match lint::fix_file(&plan.rel_path, &plan.slug, &plan.path, &plan.status) {
                 Ok(fixed) if !fixed.is_empty() => {
                     for issue in &fixed {
                         fixed_lines.push(format!(

@@ -19,13 +19,25 @@ pub fn frontmatter_status_raw(content: &str) -> Option<String> {
     })
 }
 
+/// The frontmatter `dateUpdated`, when it is a real `YYYY-MM-DD`.
+fn frontmatter_date_updated(content: &str) -> Option<NaiveDate> {
+    let (frontmatter, _) = split_frontmatter(content);
+    let raw = frontmatter?.lines().find_map(|line| {
+        line.trim_start()
+            .strip_prefix("dateUpdated:")
+            .map(|value| value.trim())
+    })?;
+    let raw = raw.trim_matches(['"', '\'']);
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok()
+}
+
 /// Apply the fixable checks to one file and return the issues that were fixed.
 /// `status` is the already-parsed frontmatter status, used for a mirror fix.
+/// A mirror repair keeps the plan's existing `dateUpdated`; it never bumps it.
 pub fn fix_file(
     rel_path: &str,
     slug: &str,
     path: &Path,
-    today: NaiveDate,
     status: &Status,
 ) -> anyhow::Result<Vec<Issue>> {
     let content = std::fs::read_to_string(path)
@@ -42,7 +54,7 @@ pub fn fix_file(
         set_status_raw_in_file(path, bare)?;
     }
     if fixes.iter().any(|issue| issue.code == "mirror-mismatch") {
-        fix_mirror_in_file(path, status, today)?;
+        fix_mirror_in_file(path, status, frontmatter_date_updated(&content))?;
     }
     Ok(fixes)
 }
@@ -286,16 +298,15 @@ mod tests {
         let content = GOOD.replace("status: WIP", "status: #WIP");
         let path = temp_file("hash", &content);
         let status = Status::Wip;
-        let today = NaiveDate::from_ymd_opt(2026, 2, 3).unwrap();
 
-        let fixed = fix_file("a.md", "2026-01-01-a", &path, today, &status).unwrap();
+        let fixed = fix_file("a.md", "2026-01-01-a", &path, &status).unwrap();
         assert_eq!(fixed.len(), 1);
         assert_eq!(fixed[0].code, "hash-status");
         let after = std::fs::read_to_string(&path).unwrap();
         assert!(after.contains("\nstatus: WIP\n"));
         assert_eq!(check("a.md", "2026-01-01-a", &after).len(), 0);
 
-        let again = fix_file("a.md", "2026-01-01-a", &path, today, &status).unwrap();
+        let again = fix_file("a.md", "2026-01-01-a", &path, &status).unwrap();
         assert!(again.is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -308,17 +319,34 @@ mod tests {
         );
         let path = temp_file("mirror", &content);
         let status = Status::Wip;
-        let today = NaiveDate::from_ymd_opt(2026, 2, 3).unwrap();
 
-        let fixed = fix_file("a.md", "2026-01-01-a", &path, today, &status).unwrap();
+        let fixed = fix_file("a.md", "2026-01-01-a", &path, &status).unwrap();
         assert_eq!(fixed.len(), 1);
         assert_eq!(fixed[0].code, "mirror-mismatch");
         let after = std::fs::read_to_string(&path).unwrap();
         assert!(
-            after.contains("**Status:** WIP (step 3/6) | **Owner:** me | **Updated:** 2026-02-03"),
+            after.contains("**Status:** WIP (step 3/6) | **Owner:** me | **Updated:** 2026-01-02"),
             "{after}"
         );
+        assert!(after.contains("\ndateUpdated: 2026-01-02\n"), "{after}");
         assert!(check("a.md", "2026-01-01-a", &after).is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn fix_keeps_the_updated_segment_when_there_is_no_frontmatter_date() {
+        let content =
+            "---\nstatus: WIP\n---\n\n# T\n\n**Status:** DONE | **Updated:** 2025-12-24\n";
+        let path = temp_file("mirror-no-date", content);
+        let status = Status::Wip;
+
+        let fixed = fix_file("a.md", "2026-01-01-a", &path, &status).unwrap();
+        assert_eq!(fixed.len(), 1);
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            after.contains("**Status:** WIP | **Updated:** 2025-12-24"),
+            "{after}"
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

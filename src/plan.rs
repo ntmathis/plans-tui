@@ -672,6 +672,9 @@ pub enum MirrorEdit<'a> {
     Rewrite { note: Option<&'a str> },
     /// Rewrite the token and `**Updated:**`, keeping any parenthetical.
     RewriteToken,
+    /// Rewrite only the token, keeping any parenthetical and the existing
+    /// `**Updated:**`; used when a format repair has no frontmatter date.
+    RewriteTokenKeepingUpdated,
     /// Put back the exact line content the journal recorded.
     Restore(&'a str),
 }
@@ -708,10 +711,24 @@ pub fn set_status_with_note_in_file(
     edit_status_in_file(path, status, date, MirrorEdit::Rewrite { note })
 }
 
-/// Rewrite just the mirror line's token and `**Updated:**`, keeping its
-/// parenthetical. Used by `--lint --fix` for `mirror-mismatch`.
-pub fn fix_mirror_in_file(path: &Path, status: &Status, date: NaiveDate) -> anyhow::Result<bool> {
-    edit_status_in_file(path, status, date, MirrorEdit::RewriteToken)
+/// Rewrite just the mirror line's token, keeping its parenthetical. When the
+/// plan has a frontmatter `dateUpdated`, that date also replaces the mirror's
+/// `**Updated:**`; a format repair must never bump either date. Used by
+/// `--lint --fix` for `mirror-mismatch`.
+pub fn fix_mirror_in_file(
+    path: &Path,
+    status: &Status,
+    date: Option<NaiveDate>,
+) -> anyhow::Result<bool> {
+    match date {
+        Some(date) => edit_status_in_file(path, status, date, MirrorEdit::RewriteToken),
+        None => edit_status_in_file(
+            path,
+            status,
+            Local::now().date_naive(),
+            MirrorEdit::RewriteTokenKeepingUpdated,
+        ),
+    }
 }
 
 /// Restore a previous status, date and — when the journal recorded one — the
@@ -857,11 +874,14 @@ fn rewrite_status_with(
         (MirrorEdit::Keep, _) | (_, None) => {}
         (MirrorEdit::Rewrite { note }, Some(i)) => {
             let date = today.format("%Y-%m-%d").to_string();
-            lines[i] = rewrite_mirror_line(&lines[i], status.label(), &date, note, false);
+            lines[i] = rewrite_mirror_line(&lines[i], status.label(), Some(&date), note, false);
         }
         (MirrorEdit::RewriteToken, Some(i)) => {
             let date = today.format("%Y-%m-%d").to_string();
-            lines[i] = rewrite_mirror_line(&lines[i], status.label(), &date, None, true);
+            lines[i] = rewrite_mirror_line(&lines[i], status.label(), Some(&date), None, true);
+        }
+        (MirrorEdit::RewriteTokenKeepingUpdated, Some(i)) => {
+            lines[i] = rewrite_mirror_line(&lines[i], status.label(), None, None, true);
         }
         (MirrorEdit::Restore(text), Some(i)) => {
             let ending = line_ending(&lines[i]).to_string();
@@ -942,7 +962,7 @@ pub fn read_mirror_line(path: &Path) -> anyhow::Result<Option<String>> {
 fn rewrite_mirror_line(
     line: &str,
     label: &str,
-    date: &str,
+    date: Option<&str>,
     note: Option<&str>,
     keep_note: bool,
 ) -> String {
@@ -991,16 +1011,20 @@ fn rewrite_mirror_line(
     segments[0] = rebuilt;
 
     let mut has_updated = false;
-    for segment in segments.iter_mut().skip(1) {
-        if let Some(at) = segment.find("**Updated:**") {
-            let prefix = &segment[..at];
-            *segment = format!("{prefix}**Updated:** {date}");
-            has_updated = true;
+    if let Some(date) = date {
+        for segment in segments.iter_mut().skip(1) {
+            if let Some(at) = segment.find("**Updated:**") {
+                let prefix = &segment[..at];
+                *segment = format!("{prefix}**Updated:** {date}");
+                has_updated = true;
+            }
         }
     }
 
     let mut out = format!("{head}{}", segments.join("|"));
-    if !has_updated {
+    if let Some(date) = date
+        && !has_updated
+    {
         out.push_str(&format!(" | **Updated:** {date}"));
     }
     out.push_str(ending);
