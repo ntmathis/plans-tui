@@ -16,6 +16,7 @@ mod clipboard;
 mod config;
 mod git;
 mod journal;
+mod lint;
 mod plan;
 mod repo;
 mod scan;
@@ -31,7 +32,7 @@ use serde::Serialize;
 
 use crate::app::{AppInit, DateFormat, Filters, GitFilters, GroupBy, RepoColumn, Sort};
 use crate::config::Config;
-use crate::plan::{Plan, Status, set_status_in_file};
+use crate::plan::{Plan, Status};
 
 const EXAMPLES: &str = "\
 EXAMPLES:
@@ -175,11 +176,27 @@ struct Cli {
     #[arg(long, value_name = "SLUG|PATH")]
     copy: Option<String>,
 
-    /// Set one plan's status in place. Rewrites only its `status:` and
-    /// `dateUpdated:` lines; refuses a plan with no frontmatter. Statuses:
+    /// Set one plan's status in place. Rewrites its `status:` and
+    /// `dateUpdated:` lines and keeps the body `**Status:**` mirror line in
+    /// sync; refuses a plan with no frontmatter. Statuses:
     /// todo, wip, uat, done, dropped.
     #[arg(long, num_args = 2, value_names = ["SLUG|PATH", "STATUS"])]
     set_status: Option<Vec<String>>,
+
+    /// Parenthetical for the mirror line written by --set-status, e.g.
+    /// "step 2/3". Without it the mirror's existing parenthetical is dropped.
+    #[arg(long, value_name = "TEXT", requires = "set_status")]
+    status_note: Option<String>,
+
+    /// Report plan format drift, one `<rel_path>:<line>: <code> <message>`
+    /// line per problem. Exits 1 when there are problems.
+    #[arg(long)]
+    lint: bool,
+
+    /// Repair the fixable --lint findings (hash statuses and mirror
+    /// mismatches). Goes through the status journal, so --undo reverts it.
+    #[arg(long, requires = "lint")]
+    fix: bool,
 
     /// Print the last N status-journal entries (default 20).
     #[arg(long, value_name = "N", num_args = 0..=1, default_missing_value = "20")]
@@ -421,7 +438,7 @@ fn main() -> Result<()> {
     // Also selector-based, and it writes: it must see the whole corpus rather
     // than the current filter, and it must run before any mode output.
     if let Some(values) = cli.set_status.as_deref() {
-        return set_status_command(&all, values);
+        return set_status_command(&all, values, cli.status_note.as_deref());
     }
 
     let filters = filters_for(&cli, &config);
@@ -463,6 +480,9 @@ fn main() -> Result<()> {
     }
     if cli.dupes {
         return print_dupes(&selected);
+    }
+    if cli.lint {
+        return lint_command(&selected, cli.fix);
     }
     if cli.list {
         return print_list(&all, &selected, &filters, &cli, group_by, strip_slug_date);
@@ -523,7 +543,9 @@ fn filters_for(cli: &Cli, config: &Config) -> Filters {
                     .collect(),
             ),
             None if cli.list => Filters::live_for_list().statuses,
-            None if cli.json || cli.ndjson || cli.paths || cli.count || cli.dupes => None,
+            None if cli.json || cli.ndjson || cli.paths || cli.count || cli.dupes || cli.lint => {
+                None
+            }
             None => Filters::live().statuses,
         },
     };
@@ -1061,13 +1083,19 @@ fn settable_status(name: &str) -> Result<Status> {
 /// `--set-status <SLUG|PATH> <STATUS>`: the one command that writes. The splice
 /// itself is `plan::set_status_in_file`, the same path the TUI's `S`/`D` use, so
 /// the two front ends cannot disagree about what gets rewritten.
-fn set_status_command(all: &[Plan], values: &[String]) -> Result<()> {
+fn set_status_command(all: &[Plan], values: &[String], note: Option<&str>) -> Result<()> {
     let [selector, status_name] = values else {
         bail!("--set-status needs a plan (slug or path) and a status");
     };
     let target = settable_status(status_name)?;
     let plan = find_plan(all, selector)?;
-    if plan.status == target {
+    let from = plan.status.label().to_string();
+    let today = Local::now().date_naive();
+    // Journal first (best-effort), then write: the entry has to describe the
+    // file *before* the edit.
+    let entry = journal::Entry::from_write(&journal::new_batch(), plan, &target, today, "cli");
+    let changed = crate::plan::set_status_with_note_in_file(&plan.path, &target, today, note)?;
+    if !changed {
         emit(&format!(
             "{} is already {}\n",
             plan.rel_path,
@@ -1075,12 +1103,6 @@ fn set_status_command(all: &[Plan], values: &[String]) -> Result<()> {
         ));
         return Ok(());
     }
-    let from = plan.status.label().to_string();
-    let today = Local::now().date_naive();
-    // Journal first (best-effort), then write: the entry has to describe the
-    // file *before* the edit.
-    let entry = journal::Entry::from_write(&journal::new_batch(), plan, &target, today, "cli");
-    set_status_in_file(&plan.path, &target, today)?;
     journal_note(&entry);
     emit(&format!(
         "{}: {} -> {}\n",
@@ -1088,6 +1110,88 @@ fn set_status_command(all: &[Plan], values: &[String]) -> Result<()> {
         from,
         target.label()
     ));
+    Ok(())
+}
+
+/// `--lint [--fix]`: one line per finding, grouped by repo. Exit 1 when a
+/// non-warning problem remains.
+fn lint_command(plans: &[&Plan], fix: bool) -> Result<()> {
+    let today = Local::now().date_naive();
+    let batch = journal::new_batch();
+    let mut entries: Vec<journal::Entry> = Vec::new();
+    let mut groups: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    let mut problems = 0usize;
+
+    for plan in plans {
+        let apply = fix;
+        let mut fixed_lines: Vec<String> = Vec::new();
+        if apply {
+            // Describe the file before the write, for --undo.
+            let entry = journal::Entry::from_write(&batch, plan, &plan.status, today, "lint");
+            match lint::fix_file(&plan.rel_path, &plan.slug, &plan.path, today, &plan.status) {
+                Ok(fixed) if !fixed.is_empty() => {
+                    for issue in &fixed {
+                        fixed_lines.push(format!(
+                            "{}:{}: {} fixed: {}",
+                            issue.rel_path, issue.line, issue.code, issue.message
+                        ));
+                    }
+                    entries.push(entry);
+                }
+                Ok(_) => {}
+                Err(err) => eprintln!("plans: {}: {err}", plan.rel_path),
+            }
+        }
+
+        let content = match std::fs::read_to_string(&plan.path) {
+            Ok(content) => content,
+            Err(err) => {
+                eprintln!("plans: {}: {err}", plan.rel_path);
+                continue;
+            }
+        };
+        let lines = groups.entry(plan.repo_root.clone()).or_default();
+        lines.extend(fixed_lines);
+        for issue in lint::check(&plan.rel_path, &plan.slug, &content) {
+            if !issue.warning {
+                problems += 1;
+            }
+            lines.push(format!(
+                "{}:{}: {} {}{}",
+                issue.rel_path,
+                issue.line,
+                issue.code,
+                issue.message,
+                if issue.warning { " (warning)" } else { "" }
+            ));
+        }
+    }
+
+    let mut out = String::new();
+    for (repo, lines) in &groups {
+        if lines.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("{}:\n", repo.display()));
+        for line in lines {
+            out.push_str(&format!("  {line}\n"));
+        }
+    }
+    if out.is_empty() {
+        out.push_str("(no lint problems)\n");
+    }
+    emit(&out);
+
+    if !entries.is_empty() {
+        if let Some(path) = journal::default_path() {
+            if let Err(err) = journal::append(&path, &entries) {
+                eprintln!("plans: fixes written but journal not updated: {err}");
+            }
+        }
+    }
+    if problems > 0 {
+        std::process::exit(1);
+    }
     Ok(())
 }
 

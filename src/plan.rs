@@ -380,9 +380,7 @@ pub fn parse_header(prefix: &str, stem: &str, mtime: Option<NaiveDate>) -> Parse
 /// The value of a `**Status:**` line in the first 15 lines of a body, cut at
 /// the first `|`. Plain `status:` is ignored: it matches code snippets.
 pub(crate) fn scan_body_status(body: &str) -> Option<String> {
-    body.lines()
-        .take(15)
-        .find_map(|line| mirror_status_text(line))
+    body.lines().take(15).find_map(mirror_status_text)
 }
 
 /// The first word of an inferred status line: `Approved in conversation; …`
@@ -799,6 +797,7 @@ fn write_atomic(path: &Path, content: &str) -> anyhow::Result<()> {
 }
 
 /// The pure half of [`set_status_in_file`]. `None` means "no frontmatter".
+#[cfg(test)]
 fn rewrite_status(content: &str, status: &Status, today: NaiveDate) -> Option<String> {
     rewrite_status_with(content, status, today, MirrorEdit::Rewrite { note: None })
 }
