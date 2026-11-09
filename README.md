@@ -65,13 +65,30 @@ plans --list                grouped plain text instead of the TUI
 plans --json                every matching plan, for scripts and agents
 plans --handoff <slug>      print one handoff prompt, never touching the clipboard
 plans --copy <slug>         the same, and copy it
-plans --set-status <slug> <status>
+plans --set-status <slug> <status> [--status-note "step 2/3"]
+plans --lint [--fix]        plan format drift, and the fixable half of it
 plans --stale [days]        TODO/WIP/UAT older than the cutoff
 plans --repo notes --status wip --since 2026-09-01 --has-handoff
 plans --history / --undo    the status journal, and rolling it back
 ```
 
 `plans --help` lists every flag and its default.
+
+`--set-status` also keeps the body's
+`**Status:** … | **Owner:** … | **Updated:** …` mirror line in sync: the status
+token becomes the new bare label, `**Updated:**` becomes today, and an existing
+parenthetical is dropped unless you pass `--status-note "step 2/3"`. Plans with
+no mirror line are left alone. `--undo` restores the frontmatter and the mirror
+line byte-for-byte.
+
+`--lint` reports format drift, one `<rel_path>:<line>: <code> <message>` line
+per problem, grouped by repo, and exits 1 when there is one. Codes:
+`hash-status`, `no-frontmatter`, `bad-status`, `no-updated`, `mirror-mismatch`,
+`prefix-filename`, and the warning-only `no-handoff`. `--fix` repairs only
+`hash-status` (strip the `#`) and `mirror-mismatch` (rewrite the mirror token
+from the frontmatter, keeping its parenthetical); it never renames files or
+invents frontmatter. Fixes go through the status journal, so `--undo` reverts a
+fix batch, and a second `--fix` changes nothing.
 
 Keys in the TUI:
 
