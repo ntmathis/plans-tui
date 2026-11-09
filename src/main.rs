@@ -198,6 +198,11 @@ struct Cli {
     #[arg(long, requires = "lint")]
     fix: bool,
 
+    /// Also report legacy-plan findings (`no-frontmatter`, `prefix-filename`),
+    /// which are noisy across a large corpus and hidden by default.
+    #[arg(long, requires = "lint")]
+    lint_legacy: bool,
+
     /// Print the last N status-journal entries (default 20).
     #[arg(long, value_name = "N", num_args = 0..=1, default_missing_value = "20")]
     history: Option<usize>,
@@ -482,7 +487,7 @@ fn main() -> Result<()> {
         return print_dupes(&selected);
     }
     if cli.lint {
-        return lint_command(&selected, cli.fix);
+        return lint_command(&selected, cli.fix, cli.lint_legacy);
     }
     if cli.list {
         return print_list(&all, &selected, &filters, &cli, group_by, strip_slug_date);
@@ -1113,14 +1118,22 @@ fn set_status_command(all: &[Plan], values: &[String], note: Option<&str>) -> Re
     Ok(())
 }
 
+/// Findings that only legacy plans produce: no YAML frontmatter, or a
+/// `TODO-`/`WIP-`/… status prefix in the filename. Hidden unless
+/// `--lint-legacy`.
+fn is_legacy_issue(code: &str) -> bool {
+    matches!(code, "no-frontmatter" | "prefix-filename")
+}
+
 /// `--lint [--fix]`: one line per finding, grouped by repo. Exit 1 when a
 /// non-warning problem remains.
-fn lint_command(plans: &[&Plan], fix: bool) -> Result<()> {
+fn lint_command(plans: &[&Plan], fix: bool, legacy: bool) -> Result<()> {
     let today = Local::now().date_naive();
     let batch = journal::new_batch();
     let mut entries: Vec<journal::Entry> = Vec::new();
     let mut groups: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
     let mut problems = 0usize;
+    let mut hidden_legacy = 0usize;
 
     for plan in plans {
         let apply = fix;
@@ -1153,6 +1166,10 @@ fn lint_command(plans: &[&Plan], fix: bool) -> Result<()> {
         let lines = groups.entry(plan.repo_root.clone()).or_default();
         lines.extend(fixed_lines);
         for issue in lint::check(&plan.rel_path, &plan.slug, &content) {
+            if !legacy && is_legacy_issue(issue.code) {
+                hidden_legacy += 1;
+                continue;
+            }
             if !issue.warning {
                 problems += 1;
             }
@@ -1177,8 +1194,13 @@ fn lint_command(plans: &[&Plan], fix: bool) -> Result<()> {
             out.push_str(&format!("  {line}\n"));
         }
     }
-    if out.is_empty() {
+    if out.is_empty() && hidden_legacy == 0 {
         out.push_str("(no lint problems)\n");
+    }
+    if hidden_legacy > 0 {
+        out.push_str(&format!(
+            "({hidden_legacy} legacy findings hidden; --lint-legacy to show)\n"
+        ));
     }
     emit(&out);
 

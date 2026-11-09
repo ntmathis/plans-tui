@@ -84,7 +84,10 @@ line byte-for-byte.
 `--lint` reports format drift, one `<rel_path>:<line>: <code> <message>` line
 per problem, grouped by repo, and exits 1 when there is one. Codes:
 `hash-status`, `no-frontmatter`, `bad-status`, `no-updated`, `mirror-mismatch`,
-`prefix-filename`, and the warning-only `no-handoff`. `--fix` repairs only
+`prefix-filename`, and the warning-only `no-handoff`. `no-frontmatter` and
+`prefix-filename` are legacy-plan findings and hidden by default (they are the
+bulk of a large corpus); `--lint-legacy` shows them, and the last line counts
+what was hidden. `--fix` repairs only
 `hash-status` (strip the `#`) and `mirror-mismatch` (rewrite the mirror token
 from the frontmatter, keeping its parenthetical); it never renames files or
 invents frontmatter. Fixes go through the status journal, so `--undo` reverts a
