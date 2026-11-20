@@ -1393,6 +1393,192 @@ mod tests {
         assert_eq!(valued.stale, Some(Some(30)));
     }
 
+    use crate::app::tests::plan;
+
+    fn statuses(set: &[Status]) -> Option<std::collections::HashSet<Status>> {
+        Some(set.iter().cloned().collect())
+    }
+
+    #[test]
+    fn json_rows_field_names_are_stable() {
+        let mut p = plan("a-widget", Status::Wip, "dotfiles", "2026-11-19", "Widget");
+        p.rel_path = "docs/plans/a-widget.md".to_string();
+        p.has_handoff = true;
+
+        let value = serde_json::to_value(json_rows(&[&p], None)).unwrap();
+        let row = value[0].as_object().unwrap();
+        let keys: std::collections::BTreeSet<&str> = row.keys().map(String::as_str).collect();
+        let expected: std::collections::BTreeSet<&str> = [
+            "path",
+            "repo_root",
+            "repo_name",
+            "rel_path",
+            "slug",
+            "title",
+            "status",
+            "status_key",
+            "status_raw",
+            "status_inferred",
+            "date_created",
+            "date_updated",
+            "age_days",
+            "content_hash",
+            "duplicate_of",
+            "worktree",
+            "git_status",
+            "tags",
+            "owner",
+            "has_handoff",
+            "has_frontmatter",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(keys, expected);
+
+        assert_eq!(row["status_key"], "wip");
+        assert_eq!(row["has_handoff"], true);
+        assert!(row["git_status"].is_null());
+        assert_eq!(row["date_updated"], "2026-11-19");
+        assert_eq!(row["rel_path"], "docs/plans/a-widget.md");
+    }
+
+    #[test]
+    fn find_plan_resolves_slug_path_and_fragment() {
+        let a = plan("a-widget", Status::Wip, "dotfiles", "2026-11-19", "Widget");
+        let b = plan("b-other", Status::Done, "scratch", "2026-11-18", "Other");
+        let all = vec![a, b];
+
+        assert_eq!(find_plan(&all, "a-widget").unwrap().slug, "a-widget");
+        assert_eq!(
+            find_plan(&all, "docs/plans/b-other.md").unwrap().repo_name,
+            "scratch"
+        );
+        // A trailing fragment of the absolute path finds the same plan.
+        let fragment = format!("{}/a-widget.md", "dotfiles");
+        assert_eq!(find_plan(&all, &fragment).unwrap().slug, "a-widget");
+    }
+
+    #[test]
+    fn find_plan_rejects_missing_and_ambiguous() {
+        let all = vec![
+            plan("same", Status::Wip, "one", "2026-11-19", "One"),
+            plan("same", Status::Done, "two", "2026-11-19", "Two"),
+        ];
+        let missing = find_plan(&all, "nope").unwrap_err().to_string();
+        assert!(missing.contains("no plan matches"), "{missing}");
+
+        let ambiguous = find_plan(&all, "same").unwrap_err().to_string();
+        assert!(ambiguous.contains("matches 2 plans"), "{ambiguous}");
+    }
+
+    #[test]
+    fn hidden_footer_counts_hidden_statuses() {
+        let all = vec![
+            plan("a", Status::Done, "repo", "2026-11-01", "A"),
+            plan("b", Status::Done, "repo", "2026-11-01", "B"),
+            plan("c", Status::Dropped, "repo", "2026-11-01", "C"),
+            plan("d", Status::Wip, "repo", "2026-11-01", "D"),
+        ];
+        let filters = Filters {
+            statuses: statuses(&[Status::Todo, Status::Wip, Status::Uat]),
+            ..Filters::default()
+        };
+        assert_eq!(
+            hidden_footer(&all, &filters).as_deref(),
+            Some("(hiding 2 DONE / 1 DROPPED; pass --status all)")
+        );
+
+        let everything = Filters::default();
+        assert!(hidden_footer(&all, &everything).is_none());
+
+        let only_live = Filters {
+            statuses: statuses(&[Status::Done, Status::Dropped, Status::Wip]),
+            ..Filters::default()
+        };
+        assert!(hidden_footer(&all, &only_live).is_none());
+    }
+
+    #[test]
+    fn truncate_counts_chars_and_adds_ellipsis() {
+        assert_eq!(truncate("abc", 5), "abc");
+        assert_eq!(truncate("abcdef", 4), "abc…");
+        let wide = truncate("héllo wörld", 6);
+        assert_eq!(wide.chars().count(), 6);
+        assert!(wide.ends_with('…'));
+    }
+
+    #[test]
+    fn parse_date_accepts_iso_and_trims() {
+        assert_eq!(
+            parse_date(" 2026-11-19 ").unwrap(),
+            chrono::NaiveDate::from_ymd_opt(2026, 11, 19).unwrap()
+        );
+        let err = parse_date("11/19/2026").unwrap_err().to_string();
+        assert!(err.contains("YYYY-MM-DD"), "{err}");
+    }
+
+    #[test]
+    fn friendly_time_formats_rfc3339_or_echoes() {
+        assert_eq!(
+            friendly_time("2026-11-19T10:30:00-06:00"),
+            "2026-11-19 10:30"
+        );
+        assert_eq!(friendly_time("garbage"), "garbage");
+    }
+
+    #[test]
+    fn relative_to_roots_strips_the_longest_root() {
+        let roots = vec![PathBuf::from("/a"), PathBuf::from("/a/b")];
+        assert_eq!(relative_to_roots(Path::new("/a/b/c.md"), &roots), "c.md");
+        assert_eq!(
+            relative_to_roots(Path::new("/elsewhere/c.md"), &roots),
+            "/elsewhere/c.md"
+        );
+    }
+
+    #[test]
+    fn stale_resolution_precedence() {
+        let config = Config::default();
+        let cli = Cli::try_parse_from(["plans"]).unwrap();
+        assert_eq!(resolve_stale_days(&cli, &config), None);
+
+        let cli = Cli::try_parse_from(["plans", "--stale"]).unwrap();
+        assert_eq!(resolve_stale_days(&cli, &config), Some(14));
+
+        let cli = Cli::try_parse_from(["plans", "--stale", "3"]).unwrap();
+        assert_eq!(resolve_stale_days(&cli, &config), Some(3));
+
+        let config = Config {
+            stale_days: Some(30),
+            ..Config::default()
+        };
+        let cli = Cli::try_parse_from(["plans", "--stale"]).unwrap();
+        assert_eq!(resolve_stale_days(&cli, &config), Some(30));
+
+        let cli = Cli::try_parse_from(["plans"]).unwrap();
+        assert_eq!(resolve_stale_marker(&cli, &config), 30);
+    }
+
+    #[test]
+    fn filters_for_status_defaults_per_mode() {
+        let config = Config::default();
+
+        let json = Cli::try_parse_from(["plans", "--json"]).unwrap();
+        assert_eq!(filters_for(&json, &config).statuses, None);
+
+        let list = Cli::try_parse_from(["plans", "--list"]).unwrap();
+        assert_eq!(
+            filters_for(&list, &config).statuses,
+            Filters::live_for_list().statuses
+        );
+
+        let all = Cli::try_parse_from(["plans", "--status", "all"]).unwrap();
+        assert_eq!(
+            filters_for(&all, &config).statuses,
+            app::parse_statuses("all").unwrap()
+        );
+    }
+
     #[test]
     fn settable_status_accepts_only_the_five_real_states() {
         for (name, expected) in [
