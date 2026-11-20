@@ -34,3 +34,7 @@ dirs = "5"
 # chars (titles contain em dashes and emoji).
 unicode-width = "0.2"
 blake3 = "1.8.7"
+
+[dev-dependencies]
+assert_cmd = "2"
+tempfile = "3"
