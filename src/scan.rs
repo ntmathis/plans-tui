@@ -275,7 +275,7 @@ const VENDORED_PAIR: (&str, &str) = ("free-claude-code", "agent_workspace");
 /// Group byte-identical plans and point every copy at its canonical twin.
 ///
 /// The canonical copy is the one that is not vendored, then the one with the
-/// shortest repo root, then repo name, then path — deterministic without any
+/// shortest repo root, then repo name, then path: deterministic without any
 /// fixtures. Files with no twin keep `duplicate_of: None`.
 pub fn mark_duplicates(plans: &mut [Plan]) {
     let mut groups: HashMap<String, Vec<usize>> = HashMap::new();

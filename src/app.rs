@@ -1296,7 +1296,7 @@ impl App {
             .iter()
             .any(|index| self.plans[*index].has_frontmatter)
         {
-            self.toast("no frontmatter — refusing to invent one");
+            self.toast("no frontmatter, refusing to invent one");
             return;
         }
         self.status_edit = Some(StatusEdit {

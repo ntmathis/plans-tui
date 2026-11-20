@@ -2,7 +2,7 @@
 //!
 //! Precedence is always **CLI flag > config file > built-in default**, so
 //! anything set here can be overridden for one invocation. A broken config in
-//! the default location warns to stderr and falls back to defaults — a typo
+//! the default location warns to stderr and falls back to defaults; a typo
 //! should not make the dashboard unusable. An explicitly passed `--config` is
 //! fatal instead, because that file was asked for by name.
 
@@ -58,7 +58,7 @@ pub struct Config {
     /// relative to the scan root. Not a glob: each entry is a plain "path
     /// contains this string" test, so `"docs/adr"` drops every path containing
     /// it and `"node_modules"` drops every dependency tree. Glob-shaped
-    /// entries like `"**/node_modules/**"` match nothing — write the substring.
+    /// entries like `"**/node_modules/**"` match nothing; write the substring.
     pub exclude: Option<Vec<String>>,
 }
 

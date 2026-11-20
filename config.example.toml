@@ -1,4 +1,4 @@
-# plans-tui — example config.
+# plans-tui: example config.
 #
 # Read from ~/.config/plans/config.toml (or $PLANS_CONFIG / --config PATH).
 # Every option here is a *default*: a CLI flag always wins, e.g.

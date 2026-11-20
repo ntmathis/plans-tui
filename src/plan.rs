@@ -86,7 +86,7 @@ impl Status {
     }
 
     /// Stable lowercase key for machine consumers. `Other` collapses to
-    /// `other` — the raw value is in `status_raw`.
+    /// `other`; the raw value is in `status_raw`.
     pub fn key(&self) -> &'static str {
         match self {
             Status::Todo => "todo",
@@ -388,7 +388,7 @@ pub(crate) fn scan_body_status(body: &str) -> Option<String> {
 pub(crate) fn first_status_word(raw: &str) -> &str {
     let raw = raw.trim().trim_start_matches('#');
     let end = raw
-        .find(|c: char| c.is_whitespace() || "(,;.—".contains(c))
+        .find(|c: char| c.is_whitespace() || "(,;.\u{2014}".contains(c))
         .unwrap_or(raw.len());
     &raw[..end]
 }
@@ -691,7 +691,7 @@ pub fn set_status_in_file(path: &Path, status: &Status, today: NaiveDate) -> any
 
 /// [`set_status_in_file`] with the date supplied, so an undo can restore the
 /// `dateUpdated` that was there before a write. Returns whether the file
-/// actually changed — an undo that restores an already-restored file is a
+/// actually changed; an undo that restores an already-restored file is a
 /// no-op and should not be reported as work.
 pub fn set_status_and_date_in_file(
     path: &Path,
@@ -731,7 +731,7 @@ pub fn fix_mirror_in_file(
     }
 }
 
-/// Restore a previous status, date and — when the journal recorded one — the
+/// Restore a previous status, date and (when the journal recorded one) the
 /// exact mirror line. `None` leaves the mirror untouched.
 pub fn restore_status_and_date_in_file(
     path: &Path,
@@ -1089,12 +1089,12 @@ mod tests {
              status: #UAT\n\
              ---\n\
              \n\
-             # Gotchi Box — face-always HUD\n";
+             # Gotchi Box - face-always HUD\n";
         let h = parse_header(content, "2026-09-13-widgetbox-hud-menu", None);
         assert_eq!(h.status, Status::Uat);
         assert_eq!(h.status_raw.as_deref(), Some("#UAT"));
         assert!(h.has_frontmatter);
-        assert_eq!(h.title, "Gotchi Box — face-always HUD");
+        assert_eq!(h.title, "Gotchi Box - face-always HUD");
         assert_eq!(h.tags, vec!["plan", "tui"]);
         assert_eq!(h.owner.as_deref(), Some("unassigned"));
         assert_eq!(h.date_created, date(2026, 9, 13));
@@ -1262,11 +1262,11 @@ mod tests {
     #[test]
     fn status_edit_rewrites_only_the_two_lines() {
         let today = date(2026, 9, 14).unwrap();
-        let content = "---\ndateCreated: 2026-01-01\ndateUpdated: 2026-01-02\ntags: [plan, a]\nowner: unassigned\nstatus: #WIP\n---\n\n# Title\n\nbody — untouched\n";
+        let content = "---\ndateCreated: 2026-01-01\ndateUpdated: 2026-01-02\ntags: [plan, a]\nowner: unassigned\nstatus: #WIP\n---\n\n# Title\n\nbody \u{2014} untouched\n";
         let out = rewrite_status(content, &Status::Uat, today).unwrap();
         assert_eq!(
             out,
-            "---\ndateCreated: 2026-01-01\ndateUpdated: 2026-09-14\ntags: [plan, a]\nowner: unassigned\nstatus: UAT\n---\n\n# Title\n\nbody — untouched\n"
+            "---\ndateCreated: 2026-01-01\ndateUpdated: 2026-09-14\ntags: [plan, a]\nowner: unassigned\nstatus: UAT\n---\n\n# Title\n\nbody \u{2014} untouched\n"
         );
     }
 

@@ -1,4 +1,4 @@
-//! `plans` — a global plan dashboard across every repo in `~/src`.
+//! `plans`: a global plan dashboard across every repo in `~/src`.
 //!
 //! Read-only by default: the only write path is the optional status edit (`S`
 //! or `D` in the TUI), which lives behind a confirm prompt.
@@ -23,6 +23,7 @@ mod scan;
 mod ui;
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -39,6 +40,7 @@ EXAMPLES:
   plans                                    TUI over ~/src (live work first)
   plans --here                             TUI over just the current repo
   plans --list                             live work, grouped by status
+  plans | cat                              not a terminal: same as --list
   plansl                                   alias for `plans --list`
   plans --status all --repo notes          one repo, every status, in the TUI
   plans --json | jq '.[].slug'             every plan, machine-readable
@@ -99,7 +101,8 @@ JSON FIELDS:
 
 MODES (pick at most one): --list, --json, --ndjson, --paths, --count,
 --handoff, --copy, --dupes, --history, --undo, --scan-report.  With none of
-them you get the TUI.
+them you get the TUI, or --list when stdout is not a terminal (piped, captured,
+run by an agent).
 
 STATUS DEFAULTS: machine modes dump everything unless you pass --status or the
 config sets one; --list shows live work (TODO/WIP/UAT); the TUI shows live work
@@ -327,6 +330,25 @@ struct Cli {
     config: Option<PathBuf>,
 }
 
+impl Cli {
+    /// True when a flag already picked a non-TUI mode.
+    fn has_mode(&self) -> bool {
+        self.list
+            || self.json
+            || self.ndjson
+            || self.paths
+            || self.count
+            || self.scan_report
+            || self.dupes
+            || self.lint
+            || self.handoff.is_some()
+            || self.copy.is_some()
+            || self.set_status.is_some()
+            || self.history.is_some()
+            || self.undo.is_some()
+    }
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum SortArg {
     Updated,
@@ -398,7 +420,12 @@ impl From<RepoColumnArg> for RepoColumn {
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    // No mode and nowhere to draw (piped, captured, run by an agent): behave
+    // like `--list` instead of starting a TUI nobody can see.
+    if !cli.has_mode() && !std::io::stdout().is_terminal() {
+        cli.list = true;
+    }
 
     let loaded = config::load(cli.config.as_deref())?;
     for warning in &loaded.warnings {
@@ -775,7 +802,7 @@ fn print_count(plans: &[&Plan]) -> Result<()> {
 }
 
 /// `--scan-report`: what discovery found and why. The review surface for the
-/// broader tiers — run it once, add `exclude` entries for anything that is not
+/// broader tiers; run it once, add `exclude` entries for anything that is not
 /// actually a plan.
 fn print_scan_report(roots: &[PathBuf]) -> Result<()> {
     let started = std::time::Instant::now();
@@ -796,7 +823,7 @@ fn print_scan_report(roots: &[PathBuf]) -> Result<()> {
 
     let noun = if roots.len() == 1 { "root" } else { "roots" };
     let mut out = format!(
-        "scanned {} {noun} in {:.2}s — {} plans (dir {dirs}, dated {dated}, frontmatter {frontmatter})\n",
+        "scanned {} {noun} in {:.2}s: {} plans (dir {dirs}, dated {dated}, frontmatter {frontmatter})\n",
         roots.len(),
         elapsed.as_secs_f64(),
         scan.plans.len(),
@@ -879,7 +906,7 @@ fn relative_to_roots(path: &Path, roots: &[PathBuf]) -> String {
 
 /// `--dupes`: group the filtered plans by content hash and print every group
 /// with more than one member, the canonical path first and its copies indented.
-/// Byte-identical only — near-duplicates are a different problem.
+/// Byte-identical only; near-duplicates are a different problem.
 fn print_dupes(plans: &[&Plan]) -> Result<()> {
     let mut groups: BTreeMap<&str, Vec<&Plan>> = BTreeMap::new();
     for plan in plans {
@@ -1011,7 +1038,7 @@ fn display_slug(plan: &Plan, strip_slug_date: bool) -> &str {
     }
 }
 
-/// `(hiding 174 DONE / 3 DROPPED — pass --status all)`.
+/// `(hiding 174 DONE / 3 DROPPED; pass --status all)`.
 fn hidden_footer(all: &[Plan], filters: &Filters) -> Option<String> {
     let statuses = filters.statuses.as_ref()?;
     let mut counts: BTreeMap<u8, (String, usize)> = BTreeMap::new();
@@ -1031,10 +1058,7 @@ fn hidden_footer(all: &[Plan], filters: &Filters) -> Option<String> {
         .values()
         .map(|(label, n)| format!("{n} {label}"))
         .collect();
-    Some(format!(
-        "(hiding {} — pass --status all)",
-        parts.join(" / ")
-    ))
+    Some(format!("(hiding {}; pass --status all)", parts.join(" / ")))
 }
 
 /// The prompt `--handoff` and `--copy` share: the plan's own block, or a
@@ -1055,7 +1079,7 @@ fn print_handoff(all: &[Plan], selector: &str) -> Result<()> {
     }
     emit(&out);
     if synthesized {
-        eprintln!("plans: no Handoff Prompt in {selector} — synthesized one (nothing copied)");
+        eprintln!("plans: no Handoff Prompt in {selector}; synthesized one (nothing copied)");
     }
     Ok(())
 }
@@ -1068,7 +1092,7 @@ fn copy_handoff(all: &[Plan], selector: &str) -> Result<()> {
     }
     emit(&out);
     if synthesized {
-        eprintln!("plans: no Handoff Prompt in {selector} — synthesized one");
+        eprintln!("plans: no Handoff Prompt in {selector}; synthesized one");
     }
     if !clipboard::copy(&prompt) {
         eprintln!("plans: pbcopy unavailable; prompt printed to stdout only");
@@ -1319,6 +1343,43 @@ fn parse_date(raw: &str) -> Result<chrono::NaiveDate> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn has_mode_is_false_only_for_the_tui() {
+        assert!(!Cli::try_parse_from(["plans"]).unwrap().has_mode());
+        assert!(
+            !Cli::try_parse_from(["plans", "--here", "--status", "all"])
+                .unwrap()
+                .has_mode()
+        );
+        for flag in [
+            "--list",
+            "--json",
+            "--ndjson",
+            "--paths",
+            "--count",
+            "--dupes",
+            "--lint",
+            "--scan-report",
+            "--history",
+            "--undo",
+        ] {
+            assert!(
+                Cli::try_parse_from(["plans", flag]).unwrap().has_mode(),
+                "{flag}"
+            );
+        }
+        assert!(
+            Cli::try_parse_from(["plans", "--handoff", "x"])
+                .unwrap()
+                .has_mode()
+        );
+        assert!(
+            Cli::try_parse_from(["plans", "--set-status", "x", "done"])
+                .unwrap()
+                .has_mode()
+        );
+    }
 
     #[test]
     fn stale_is_optional_valued() {

@@ -5,7 +5,7 @@
 [![ci](https://github.com/ntmathis/plans-tui/actions/workflows/ci.yml/badge.svg)](https://github.com/ntmathis/plans-tui/actions/workflows/ci.yml)
 
 A terminal dashboard for markdown plan files across all your repos, grouped by
-their frontmatter status — built for agent workflows where one model plans and
+their frontmatter status, built for agent workflows where one model plans and
 another executes.
 
 ![plans-tui demo](https://github.com/ntmathis/plans-tui/releases/download/demo-assets/demo.gif)
@@ -46,8 +46,8 @@ Read this plan, then follow it step by step. Commit after each step.
 
 Status is one of `TODO`, `WIP`, `UAT`, `DONE`, `DROPPED`. The
 `## Handoff Prompt` section is optional: `Y` synthesizes one from the plan's
-location when it is missing. The full convention — including what each status
-means and how plans move between them — is in
+location when it is missing. The full convention (including what each status
+means and how plans move between them) is in
 [AGENTS.md](https://github.com/ntmathis/dotfiles/blob/main/AGENTS.md).
 
 The detail pane shows the full plan, scrollable to the last line. A plan with
@@ -62,6 +62,7 @@ detail pane and `"status_inferred": true` in JSON.
 plans                       the TUI, scanning every plans/ dir under ~/src
 plans --here                the current repo only
 plans --list                grouped plain text instead of the TUI
+plans | cat                 stdout not a terminal (pipe, agent): same as --list
 plans --json                every matching plan, for scripts and agents
 plans --handoff <slug>      print one handoff prompt, never touching the clipboard
 plans --copy <slug>         the same, and copy it
@@ -100,8 +101,8 @@ Keys in the TUI:
 | `j` / `k`, arrows | move |
 | `Tab` | toggle the detail pane (right side when wide, bottom half when tall or narrow) |
 | mouse | wheel scrolls · click selects · drag the detail pane's border to resize |
-| `/` | fuzzy filter — Enter commits, Esc clears |
-| `1`–`6` | toggle TODO / WIP / UAT / DONE / DROPPED / UNKNOWN |
+| `/` | fuzzy filter: Enter commits, Esc clears |
+| `1`-`6` | toggle TODO / WIP / UAT / DONE / DROPPED / UNKNOWN |
 | `a` | show every status |
 | `s` | cycle grouping: status → repo → week → none |
 | `y` / `Y` | copy the handoff prompt / a synthesized one |
@@ -112,9 +113,9 @@ Keys in the TUI:
 ## Config
 
 Optional, read from `~/.config/plans/config.toml` (or `$PLANS_CONFIG`, or
-`--config PATH`). Every key there is a default — a CLI flag always wins. See
+`--config PATH`). Every key there is a default; a CLI flag always wins. See
 [`config.example.toml`](config.example.toml).
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
