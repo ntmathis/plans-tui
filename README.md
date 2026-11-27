@@ -69,6 +69,8 @@ plans --copy <slug>         the same, and copy it
 plans --set-status <slug> <status> [--status-note "step 2/3"]
 plans --lint [--fix]        plan format drift, and the fixable half of it
 plans --stale [days]        TODO/WIP/UAT older than the cutoff
+plans --sweep [days]         UAT older than the cutoff, as "UAT by silence"
+plans --sweep 30 --apply     close them all in one batch; `--undo` reverts it
 plans --repo notes --status wip --since 2026-09-01 --has-handoff
 plans --history / --undo    the status journal, and rolling it back
 ```
@@ -81,6 +83,12 @@ token becomes the new bare label, `**Updated:**` becomes today, and an existing
 parenthetical is dropped unless you pass `--status-note "step 2/3"`. Plans with
 no mirror line are left alone. `--undo` restores the frontmatter and the mirror
 line byte-for-byte.
+
+`--sweep` closes stale UAT plans as `DONE (UAT by silence, <today>)`: candidates
+are UAT plans at least DAYS old (default: `stale_days`, else 14). It is a dry
+run unless you pass `--apply`, which writes every change under one journal
+batch, so a single `plans --undo` reverts the whole sweep. WIP/TODO plans,
+worktree copies and non-canonical duplicates are never touched.
 
 `--lint` reports format drift, one `<rel_path>:<line>: <code> <message>` line
 per problem, grouped by repo, and exits 1 when there is one. Codes:
