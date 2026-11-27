@@ -125,6 +125,7 @@ config sets hide_worktree_dupes = false.";
         "handoff",
         "copy",
         "set_status",
+        "sweep",
         "dupes",
         "history",
         "undo",
@@ -190,6 +191,17 @@ struct Cli {
     /// "step 2/3". Without it the mirror's existing parenthetical is dropped.
     #[arg(long, value_name = "TEXT", requires = "set_status")]
     status_note: Option<String>,
+
+    /// Close every UAT plan whose dateUpdated is at least DAYS days old
+    /// (default: the `stale_days` config key, else 14) as DONE with the
+    /// mirror note `(UAT by silence, <today>)`. Dry-run unless --apply.
+    #[arg(long, value_name = "DAYS", num_args = 0..=1)]
+    sweep: Option<Option<i64>>,
+
+    /// Actually write the --sweep changes, all under one journal batch so a
+    /// single `plans --undo` reverts them.
+    #[arg(long, requires = "sweep")]
+    apply: bool,
 
     /// Report plan format drift, one `<rel_path>:<line>: <code> <message>`
     /// line per problem. Exits 1 when there are problems.
@@ -344,6 +356,7 @@ impl Cli {
             || self.handoff.is_some()
             || self.copy.is_some()
             || self.set_status.is_some()
+            || self.sweep.is_some()
             || self.history.is_some()
             || self.undo.is_some()
     }
@@ -471,6 +484,11 @@ fn main() -> Result<()> {
     // than the current filter, and it must run before any mode output.
     if let Some(values) = cli.set_status.as_deref() {
         return set_status_command(&all, values, cli.status_note.as_deref());
+    }
+    // Also writes, and also runs before the display filters: it picks its own
+    // candidates (UAT only) and honors --repo/--since but not --status.
+    if cli.sweep.is_some() {
+        return sweep_command(&all, &cli, &config);
     }
 
     let filters = filters_for(&cli, &config);
@@ -1139,6 +1157,100 @@ fn set_status_command(all: &[Plan], values: &[String], note: Option<&str>) -> Re
         from,
         target.label()
     ));
+    Ok(())
+}
+
+/// The `--sweep` age cutoff: its own value, then the config key, then 14.
+fn resolve_sweep_days(cli: &Cli, config: &Config) -> i64 {
+    match cli.sweep {
+        Some(Some(days)) => days.max(0),
+        _ => config.stale_days.unwrap_or(14).max(0),
+    }
+}
+
+/// `--sweep [DAYS] [--apply]`: close stale UAT plans as DONE with the mirror
+/// note `(UAT by silence, <today>)`. Dry-run prints the candidates; --apply
+/// writes them all under one journal batch, so one `--undo` reverts the sweep.
+fn sweep_command(all: &[Plan], cli: &Cli, config: &Config) -> Result<()> {
+    let days = resolve_sweep_days(cli, config);
+    let today = Local::now().date_naive();
+
+    // The usual filters minus --status: a sweep only ever touches UAT, and it
+    // never writes into a worktree copy or a non-canonical duplicate.
+    let mut filters = filters_for(cli, config);
+    filters.statuses = Some([Status::Uat].into_iter().collect());
+    filters.stale_days = Some(days);
+    filters.canonical_only = true;
+    filters.hide_worktree_copies = true;
+
+    let mut skipped = 0usize;
+    for plan in all {
+        if plan.status == Status::Uat
+            && plan.age_days(today).is_some_and(|age| age >= days)
+            && (!plan.has_frontmatter || !plan.is_canonical() || plan.is_worktree_copy())
+        {
+            skipped += 1;
+        }
+    }
+
+    let candidates: Vec<&Plan> = all
+        .iter()
+        .filter(|plan| plan.has_frontmatter && filters.matches_on(plan, today))
+        .collect();
+
+    let note = format!("UAT by silence, {today}");
+    let mut out = String::new();
+
+    if !cli.apply {
+        for plan in &candidates {
+            out.push_str(&format!(
+                "would close {:<12} {}  (UAT, {}d)\n",
+                plan.repo_name,
+                plan.rel_path,
+                plan.age_days(today).unwrap_or_default()
+            ));
+        }
+        out.push_str(&format!("{} plans; re-run with --apply\n", candidates.len()));
+        if skipped > 0 {
+            out.push_str(&format!(
+                "{skipped} skipped (no frontmatter, worktree copy or duplicate)\n"
+            ));
+        }
+        emit(&out);
+        return Ok(());
+    }
+
+    let batch = journal::new_batch();
+    let mut entries: Vec<journal::Entry> = Vec::new();
+    let mut closed = 0usize;
+    for plan in &candidates {
+        let entry = journal::Entry::from_write(&batch, plan, &Status::Done, today, "sweep");
+        match crate::plan::set_status_with_note_in_file(
+            &plan.path,
+            &Status::Done,
+            today,
+            Some(&note),
+        ) {
+            Ok(true) => {
+                entries.push(entry);
+                closed += 1;
+            }
+            Ok(false) => {}
+            Err(err) => eprintln!("plans: {}: {err}", plan.rel_path),
+        }
+    }
+    if let Some(path) = journal::default_path()
+        && let Err(err) = journal::append(&path, &entries)
+    {
+        eprintln!("plans: plans closed but journal not updated: {err}");
+    }
+    out.push_str(&format!("closed {closed} plans (plans --undo reverts)\n"));
+    if skipped > 0 {
+        out.push_str(&format!(
+            "{skipped} skipped (no frontmatter, worktree copy or duplicate)\n"
+        ));
+    }
+    emit(&out);
     Ok(())
 }
 
