@@ -178,3 +178,96 @@ status: #WIP
     assert!(!text.contains("status: #WIP"), "{text}");
     assert!(text.contains("dateUpdated: 2026-01-05"), "{text}");
 }
+
+/// A UAT/WIP plan dated `days` ago, for the `--sweep` tests.
+fn aged_plan(title: &str, status: &str, days: i64) -> String {
+    let date = (chrono::Local::now().date_naive() - chrono::Duration::days(days))
+        .format("%Y-%m-%d")
+        .to_string();
+    format!(
+        "\
+---
+dateCreated: {date}
+dateUpdated: {date}
+tags: [plan]
+owner: unassigned
+status: {status}
+---
+
+# {title}
+
+**Status:** {status} | **Owner:** unassigned | **Updated:** {date}
+"
+    )
+}
+
+/// One repo with a stale UAT plan, a fresh UAT plan and a stale WIP plan.
+fn sweep_fixture() -> TempDir {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("src/demo");
+    std::fs::create_dir_all(repo.join(".git")).expect("git dir");
+    let plans = repo.join("docs/plans");
+    std::fs::create_dir_all(&plans).expect("plans dir");
+    std::fs::write(plans.join("2026-01-01-old-uat.md"), aged_plan("Old Uat", "UAT", 30))
+        .expect("old uat");
+    std::fs::write(plans.join("2026-01-02-new-uat.md"), aged_plan("New Uat", "UAT", 2))
+        .expect("new uat");
+    std::fs::write(plans.join("2026-01-03-old-wip.md"), aged_plan("Old Wip", "WIP", 30))
+        .expect("old wip");
+    tmp
+}
+
+const OLD_UAT: &str = "2026-01-01-old-uat.md";
+
+#[test]
+fn sweep_dry_run_lists_old_uat_only_and_writes_nothing() {
+    let tmp = sweep_fixture();
+    let before = std::fs::read_to_string(plan_file(tmp.path(), OLD_UAT)).expect("read");
+    let output = plans(tmp.path()).arg("--sweep").output().expect("run sweep");
+    assert!(output.status.success(), "stderr: {:?}", output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("would close"), "{stdout}");
+    assert!(stdout.contains("old-uat"), "{stdout}");
+    assert!(!stdout.contains("new-uat"), "{stdout}");
+    assert!(!stdout.contains("old-wip"), "{stdout}");
+    assert!(stdout.contains("1 plans; re-run with --apply"), "{stdout}");
+    let after = std::fs::read_to_string(plan_file(tmp.path(), OLD_UAT)).expect("read");
+    assert_eq!(before, after);
+}
+
+#[test]
+fn sweep_apply_closes_old_uat_and_undo_restores_it() {
+    let tmp = sweep_fixture();
+    let before = std::fs::read_to_string(plan_file(tmp.path(), OLD_UAT)).expect("read");
+    let wip_before = std::fs::read_to_string(plan_file(tmp.path(), "2026-01-03-old-wip.md"))
+        .expect("read wip");
+
+    plans(tmp.path())
+        .arg("--sweep")
+        .arg("--apply")
+        .assert()
+        .success();
+
+    let text = std::fs::read_to_string(plan_file(tmp.path(), OLD_UAT)).expect("read");
+    let today = chrono::Local::now().date_naive().format("%Y-%m-%d");
+    assert!(text.contains("status: DONE"), "{text}");
+    assert!(
+        text.contains(&format!("**Status:** DONE (UAT by silence, {today})")),
+        "{text}"
+    );
+    let fresh = std::fs::read_to_string(plan_file(tmp.path(), "2026-01-02-new-uat.md")).expect("read");
+    assert!(fresh.contains("status: UAT"), "{fresh}");
+    let wip_after =
+        std::fs::read_to_string(plan_file(tmp.path(), "2026-01-03-old-wip.md")).expect("read");
+    assert_eq!(wip_before, wip_after);
+
+    plans(tmp.path()).arg("--undo").assert().success();
+    let restored = std::fs::read_to_string(plan_file(tmp.path(), OLD_UAT)).expect("read");
+    assert_eq!(before, restored);
+}
+
+#[test]
+fn apply_without_sweep_is_rejected() {
+    let tmp = sweep_fixture();
+    plans(tmp.path()).arg("--apply").assert().failure();
+}
