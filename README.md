@@ -69,8 +69,8 @@ plans --copy <slug>         the same, and copy it
 plans --set-status <slug> <status> [--status-note "step 2/3"]
 plans --lint [--fix]        plan format drift, and the fixable half of it
 plans --stale [days]        TODO/WIP/UAT older than the cutoff
-plans --sweep [days]         UAT older than the cutoff, as "UAT by silence"
-plans --sweep 30 --apply     close them all in one batch; `--undo` reverts it
+plans --sweep [days]        UAT older than the cutoff, as "UAT by silence"
+plans --sweep 30 --apply    close them all in one batch; `--undo` reverts it
 plans --repo notes --status wip --since 2026-09-01 --has-handoff
 plans --history / --undo    the status journal, and rolling it back
 ```
