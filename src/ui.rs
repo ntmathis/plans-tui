@@ -31,7 +31,9 @@ const PAGE_LINES: isize = 10;
 
 // Column budget, in display cells.
 const MARKER_W: usize = 2;
-const STATUS_W: usize = 7;
+/// The status column's minimum width: `DROPPED`. Longer configured names
+/// widen it; see [`status_width`].
+const STATUS_MIN_W: usize = 7;
 const REPO_W: usize = 18;
 const SLUG_W: usize = 32;
 const GLYPH_W: usize = 2;
@@ -822,7 +824,7 @@ fn plan_line(plan: &Plan, options: RowOptions) -> Line<'static> {
         Span::styled("●", status_style),
         Span::raw(" "),
         Span::styled(
-            pad_right(status_column_label(&plan.status), STATUS_W),
+            pad_right(status_column_label(&plan.status), status_width()),
             status_style,
         ),
         Span::raw(" "),
@@ -1091,6 +1093,18 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_help(frame: &mut Frame, area: Rect, app: &App) {
+    let toggle_help = format!(
+        "toggle {} / UNKNOWN",
+        Status::lifecycle()
+            .iter()
+            .map(Status::label)
+            .collect::<Vec<_>>()
+            .join(" / ")
+    );
+    let done_help = format!(
+        "mark the selection {} (asks to confirm)",
+        Status::Done.label()
+    );
     let mut lines: Vec<Line> = [
         ("j / k, ↓ / ↑", "move selection"),
         ("v", "toggle select mode (selects the cursor row)"),
@@ -1114,8 +1128,8 @@ fn draw_help(frame: &mut Frame, area: Rect, app: &App) {
         ),
         ("Tab", "toggle the detail pane"),
         ("/", "fuzzy filter · Enter commits · Esc clears"),
-        ("1-6", "toggle TODO / WIP / UAT / DONE / DROPPED / UNKNOWN"),
-        ("D", "mark the selection #DONE (asks to confirm)"),
+        ("1-6", toggle_help.as_str()),
+        ("D", done_help.as_str()),
         ("a", "show every status"),
         ("s", "cycle grouping: status → repo → week → none"),
         ("x", "hide / show duplicate copies"),
@@ -1304,7 +1318,7 @@ fn columns(width: usize, hide_repo: bool, date_width: usize, show_git: bool) -> 
     let show_repo = !hide_repo && width >= REPO_MIN_WIDTH;
     let show_title = width >= TITLE_MIN_WIDTH;
 
-    let mut fixed = MARKER_W + 1 + STATUS_W + 1 + date_width + 1 + GLYPH_W;
+    let mut fixed = MARKER_W + 1 + status_width() + 1 + date_width + 1 + GLYPH_W;
     if show_git {
         fixed += GIT_W + 1;
     }
@@ -1351,6 +1365,17 @@ fn status_column_label(status: &Status) -> &str {
         Status::Other(_) => "OTHER",
         other => other.label(),
     }
+}
+
+/// The status column width: wide enough for every lifecycle label, which a
+/// `[statuses]` rename can lengthen.
+fn status_width() -> usize {
+    Status::lifecycle()
+        .iter()
+        .map(|status| UnicodeWidthStr::width(status.label()))
+        .max()
+        .unwrap_or(0)
+        .max(STATUS_MIN_W)
 }
 
 fn pad_right(text: &str, width: usize) -> String {

@@ -50,3 +50,12 @@ mouse = true
 # Not set on purpose: `status` would narrow EVERY mode, including
 # `plans --json`, which is meant to be a full dump for scripts.
 # Pass --status on the command line instead.
+
+# Rename the five statuses, or accept extra spellings for them. Their meaning
+# (live vs archive, what --sweep and --stale touch) never changes. The first
+# name in each list is displayed and written; every name, plus the built-in
+# one, is read as that status. Unset keys keep TODO/WIP/UAT/DONE/DROPPED.
+# A TOML table must come after the plain keys above.
+# [statuses]
+# wip = ["DOING", "IN-PROGRESS"]
+# uat = ["REVIEW", "QA"]

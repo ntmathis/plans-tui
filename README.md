@@ -131,6 +131,26 @@ Optional, read from `~/.config/plans/config.toml` (or `$PLANS_CONFIG`, or
 `--config PATH`). Every key there is a default; a CLI flag always wins. See
 [`config.example.toml`](config.example.toml).
 
+### Custom status names
+
+The five statuses keep their meaning, but you can rename them or accept
+extra spellings:
+
+```toml
+[statuses]
+wip = ["DOING"]
+uat = ["REVIEW", "QA"]
+```
+
+The first name in each list is the one shown in the TUI and written by
+`--set-status`, `--sweep` and the `S`/`D` keys. Every name in the list is
+read as that status, and so is the built-in name, so plans written before
+the rename still parse. `--status review` filters by either name. In
+`--json`, `status` shows the configured name and `status_key` stays
+`todo`/`wip`/`uat`/`done`/`dropped`, so scripts don't break. Names are one
+word of letters, digits, `-` or `_`. If the table is invalid (a name claimed
+by two statuses, say), `plans` warns and ignores the whole table.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

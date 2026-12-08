@@ -133,7 +133,10 @@ pub fn check(rel_path: &str, slug: &str, content: &str) -> Vec<Issue> {
             add(
                 *line,
                 "bad-status",
-                format!("status `{raw}` is not one of TODO/WIP/UAT/DONE/DROPPED"),
+                format!(
+                    "status `{raw}` is not one of {}",
+                    Status::lifecycle_labels()
+                ),
                 false,
                 false,
             );

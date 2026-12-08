@@ -284,3 +284,97 @@ fn apply_without_sweep_is_rejected() {
     let tmp = sweep_fixture();
     plans(tmp.path()).arg("--apply").assert().failure();
 }
+
+const GAMMA_QA: &str = "\
+---
+dateCreated: 2026-11-03
+dateUpdated: 2026-11-03
+tags: [plan]
+owner: unassigned
+status: qa
+---
+
+# Gamma
+
+**Status:** QA | **Owner:** unassigned | **Updated:** 2026-11-03
+";
+
+/// The alpha/beta fixture plus a plan written with an alias, and a config
+/// that renames WIP and UAT.
+fn renamed_fixture(statuses: &str) -> TempDir {
+    let tmp = fixture();
+    std::fs::write(plan_file(tmp.path(), "2026-11-03-gamma.md"), GAMMA_QA).expect("gamma");
+    let config_dir = tmp.path().join(".config/plans");
+    std::fs::create_dir_all(&config_dir).expect("config dir");
+    std::fs::write(config_dir.join("config.toml"), statuses).expect("config");
+    tmp
+}
+
+/// `--json` rows keyed by slug.
+fn json_rows(cmd: &mut Command) -> Vec<serde_json::Value> {
+    let output = cmd.arg("--json").output().expect("run --json");
+    assert!(output.status.success(), "stderr: {:?}", output.stderr);
+    serde_json::from_slice(&output.stdout).expect("json array")
+}
+
+fn row<'a>(rows: &'a [serde_json::Value], needle: &str) -> &'a serde_json::Value {
+    rows.iter()
+        .find(|row| row["slug"].as_str().unwrap_or_default().contains(needle))
+        .unwrap_or_else(|| panic!("no {needle} in {rows:?}"))
+}
+
+const RENAME: &str = "[statuses]\nwip = [\"DOING\"]\nuat = [\"Review\", \"QA\"]\n";
+
+#[test]
+fn renamed_statuses_display_with_stable_keys() {
+    let tmp = renamed_fixture(RENAME);
+    let rows = json_rows(&mut plans(tmp.path()));
+    let alpha = row(&rows, "alpha");
+    assert_eq!(
+        alpha["status"], "DOING",
+        "built-in WIP reads as the renamed slot"
+    );
+    assert_eq!(alpha["status_key"], "wip");
+    let gamma = row(&rows, "gamma");
+    assert_eq!(gamma["status"], "Review", "alias shows the primary name");
+    assert_eq!(gamma["status_key"], "uat");
+
+    let rows = json_rows(plans(tmp.path()).args(["--status", "review"]));
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0]["slug"].as_str().unwrap().contains("gamma"));
+}
+
+#[test]
+fn set_status_writes_the_renamed_name() {
+    let tmp = renamed_fixture(RENAME);
+    plans(tmp.path())
+        .args(["--set-status", "2026-11-01-alpha", "review"])
+        .assert()
+        .success();
+    let text = std::fs::read_to_string(plan_file(tmp.path(), "2026-11-01-alpha.md")).expect("read");
+    assert!(text.contains("status: Review"), "{text}");
+    assert!(text.contains("**Status:** Review"), "{text}");
+}
+
+#[test]
+fn alias_is_not_lint_drift() {
+    let tmp = renamed_fixture(RENAME);
+    let output = plans(tmp.path())
+        .arg("--lint")
+        .output()
+        .expect("run --lint");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("bad-status"), "{stdout}");
+    assert!(!stdout.contains("mirror-mismatch"), "{stdout}");
+}
+
+#[test]
+fn bad_statuses_table_warns_and_keeps_builtins() {
+    let tmp = renamed_fixture("[statuses]\nwip = [\"DONE\"]\n");
+    let output = plans(tmp.path()).arg("--json").output().expect("run");
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("ignoring [statuses]"), "{stderr}");
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).expect("json");
+    assert_eq!(row(&rows, "alpha")["status"], "WIP");
+}

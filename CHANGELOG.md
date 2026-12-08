@@ -8,6 +8,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- A `[statuses]` config table renames the five statuses or adds aliases, e.g.
+  `uat = ["REVIEW", "QA"]`. The first name is displayed and written, and all
+  of them (plus the built-in name) are read. In `--json`, `status_key` stays
+  stable.
 - `--lint` reports plan format drift as one `<path>:<line>: <code> <message>`
   line per problem, grouped by repo, and exits 1 when it finds any. Codes:
   `hash-status`, `no-frontmatter`, `bad-status`, `no-updated`,

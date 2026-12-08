@@ -5,6 +5,7 @@
 //! `YYYY-MM-DD` filename prefix (falling back to the filesystem mtime).
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::SystemTime;
 
 use anyhow::Context;
@@ -46,43 +47,49 @@ impl Status {
             }
         }
         let t = t.trim_start_matches('#').trim();
-        match t.to_ascii_uppercase().as_str() {
-            "" => Status::Unknown,
-            "TODO" => Status::Todo,
-            "WIP" => Status::Wip,
-            "UAT" => Status::Uat,
-            "DONE" => Status::Done,
-            "DROPPED" => Status::Dropped,
-            other => Status::Other(other.to_string()),
+        let upper = t.to_ascii_uppercase();
+        if upper.is_empty() {
+            return Status::Unknown;
         }
+        status_names()
+            .lookup(&upper)
+            .unwrap_or(Status::Other(upper))
     }
 
-    /// The five statuses reachable from `--status` and the `1`-`5` keys,
-    /// plus `unknown` for scripting.
+    /// The five statuses reachable from `--status` and the `1`-`5` keys (by
+    /// built-in or configured name), plus `unknown` for scripting. `all` is
+    /// handled by callers as "no filter" and is `None` here.
     pub fn named(name: &str) -> Option<Self> {
-        let t = name.trim().trim_start_matches('#');
-        match t.to_ascii_uppercase().as_str() {
-            "TODO" => Some(Status::Todo),
-            "WIP" => Some(Status::Wip),
-            "UAT" => Some(Status::Uat),
-            "DONE" => Some(Status::Done),
-            "DROPPED" => Some(Status::Dropped),
-            "UNKNOWN" => Some(Status::Unknown),
-            "ALL" => None, // handled by callers as "no filter"
-            _ => None,
+        let upper = name.trim().trim_start_matches('#').to_ascii_uppercase();
+        if upper == "UNKNOWN" {
+            return Some(Status::Unknown);
         }
+        status_names().lookup(&upper)
     }
 
+    /// The name shown and written for this status: the configured primary
+    /// name for a lifecycle status, the raw value for `Other`.
     pub fn label(&self) -> &str {
         match self {
-            Status::Todo => "TODO",
-            Status::Wip => "WIP",
-            Status::Uat => "UAT",
-            Status::Done => "DONE",
-            Status::Dropped => "DROPPED",
             Status::Other(s) => s.as_str(),
             Status::Unknown => "UNKNOWN",
+            lifecycle => status_names().primary(lifecycle),
         }
+    }
+
+    /// Position in [`Status::lifecycle`], `None` for `Other`/`Unknown`.
+    fn slot(&self) -> Option<usize> {
+        Self::lifecycle().iter().position(|s| s == self)
+    }
+
+    /// The lifecycle labels joined with `/`, e.g. `TODO/WIP/UAT/DONE/DROPPED`,
+    /// for messages that list what is accepted.
+    pub fn lifecycle_labels() -> String {
+        Self::lifecycle()
+            .iter()
+            .map(Status::label)
+            .collect::<Vec<_>>()
+            .join("/")
     }
 
     /// Stable lowercase key for machine consumers. `Other` collapses to
@@ -131,6 +138,130 @@ impl Status {
     pub fn is_lifecycle(&self) -> bool {
         Self::lifecycle().contains(self)
     }
+}
+
+/// The built-in name of each lifecycle status, in [`Status::lifecycle`] order.
+const BUILTIN_NAMES: [&str; 5] = ["TODO", "WIP", "UAT", "DONE", "DROPPED"];
+
+/// The config's `[statuses]` keys, in [`Status::lifecycle`] order.
+pub const STATUS_KEYS: [&str; 5] = ["todo", "wip", "uat", "done", "dropped"];
+
+/// Names that already mean something else (`--status unknown`, `--status
+/// all`, the `OTHER` column label), so a status cannot be called that.
+const RESERVED_NAMES: [&str; 3] = ["UNKNOWN", "OTHER", "ALL"];
+
+/// The spellings of the five lifecycle statuses: the config's `[statuses]`
+/// table, or the built-in `TODO`/`WIP`/`UAT`/`DONE`/`DROPPED`.
+///
+/// Each status has one primary name, which is displayed and written by
+/// `--set-status`, `--sweep` and the TUI, plus aliases that are read as that
+/// status. The built-in name is always accepted as an alias, so plans written
+/// before a rename keep their status. What a status *means* (live or archive,
+/// swept, stale) never changes; only its name does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusNames {
+    /// Per slot: the name displayed and written, case as configured.
+    primary: [String; 5],
+    /// Per slot: every accepted spelling, uppercased.
+    accepted: [Vec<String>; 5],
+}
+
+impl Default for StatusNames {
+    fn default() -> Self {
+        Self {
+            primary: BUILTIN_NAMES.map(str::to_string),
+            accepted: BUILTIN_NAMES.map(|name| vec![name.to_string()]),
+        }
+    }
+}
+
+impl StatusNames {
+    /// Build from one optional name list per slot, in [`STATUS_KEYS`] order;
+    /// `None` keeps the built-in name. The first name in a list is the
+    /// primary. Rejects empty lists, names that are not a single word of
+    /// letters, digits, `-` or `_` (the mirror-line parser stops at anything
+    /// else), reserved names, and a name claimed by two statuses.
+    pub fn new(slots: [Option<&[String]>; 5]) -> Result<Self, String> {
+        let mut names = Self::default();
+        // Every accepted name and the slot that owns it, built-ins included,
+        // so `wip = ["DONE"]` is caught as a clash with `done`.
+        let mut owner: Vec<(String, usize)> = BUILTIN_NAMES
+            .iter()
+            .enumerate()
+            .map(|(slot, name)| (name.to_string(), slot))
+            .collect();
+        for (slot, list) in slots.iter().enumerate() {
+            let Some(list) = list else { continue };
+            let key = STATUS_KEYS[slot];
+            if list.is_empty() {
+                return Err(format!(
+                    "statuses.{key} is empty; remove it to keep {}",
+                    BUILTIN_NAMES[slot]
+                ));
+            }
+            for raw in list.iter() {
+                let name = raw.trim();
+                let valid = !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+                if !valid {
+                    return Err(format!(
+                        "statuses.{key}: `{raw}` must be one word of letters, digits, `-` or `_`"
+                    ));
+                }
+                let upper = name.to_ascii_uppercase();
+                if RESERVED_NAMES.contains(&upper.as_str()) {
+                    return Err(format!("statuses.{key}: `{name}` is reserved"));
+                }
+                match owner.iter().find(|(taken, _)| *taken == upper) {
+                    Some((_, other)) if *other != slot => {
+                        return Err(format!(
+                            "`{name}` is listed under both statuses.{} and statuses.{key}",
+                            STATUS_KEYS[*other]
+                        ));
+                    }
+                    Some(_) => {}
+                    None => owner.push((upper.clone(), slot)),
+                }
+                if !names.accepted[slot].contains(&upper) {
+                    names.accepted[slot].push(upper);
+                }
+            }
+            names.primary[slot] = list[0].trim().to_string();
+        }
+        Ok(names)
+    }
+
+    /// The lifecycle status an uppercased name belongs to, if any.
+    pub fn lookup(&self, upper: &str) -> Option<Status> {
+        self.accepted
+            .iter()
+            .position(|names| names.iter().any(|name| name == upper))
+            .map(|slot| Status::lifecycle()[slot].clone())
+    }
+
+    /// The primary name of a lifecycle status; `""` for `Other`/`Unknown`,
+    /// which [`Status::label`] handles itself.
+    pub fn primary(&self, status: &Status) -> &str {
+        status.slot().map_or("", |slot| self.primary[slot].as_str())
+    }
+}
+
+/// The names in effect, set once from `main` after the config loads. Parsing
+/// happens deep in the scanner and in the TUI's rescan, which have no config
+/// to thread through, so it lives here (like `scan::set_exclude`).
+static STATUS_NAMES: OnceLock<StatusNames> = OnceLock::new();
+
+/// Install the configured status names. The first call wins; later calls are
+/// a no-op. Call before scanning.
+pub fn set_status_names(names: StatusNames) {
+    let _ = STATUS_NAMES.set(names);
+}
+
+/// The status names in effect (built-in unless `set_status_names` ran).
+pub fn status_names() -> &'static StatusNames {
+    STATUS_NAMES.get_or_init(StatusNames::default)
 }
 
 /// A plan file on disk, after parsing.
@@ -1410,5 +1541,57 @@ mod tests {
             "---\nstatus: WIP\ndateUpdated: 2026-03-03\n---\n\n# X\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn names(slots: [Option<&[&str]>; 5]) -> Result<StatusNames, String> {
+        let owned: Vec<Option<Vec<String>>> = slots
+            .iter()
+            .map(|slot| slot.map(|list| list.iter().map(|s| s.to_string()).collect()))
+            .collect();
+        let refs: Vec<Option<&[String]>> = owned.iter().map(|slot| slot.as_deref()).collect();
+        StatusNames::new(refs.try_into().expect("five slots"))
+    }
+
+    #[test]
+    fn default_status_names_are_the_builtins() {
+        let n = StatusNames::default();
+        assert_eq!(n.lookup("UAT"), Some(Status::Uat));
+        assert_eq!(n.lookup("REVIEW"), None);
+        assert_eq!(n.primary(&Status::Dropped), "DROPPED");
+    }
+
+    #[test]
+    fn renamed_status_keeps_builtin_and_aliases() {
+        let n = names([None, None, Some(&["Review", "qa"]), None, None]).expect("valid");
+        assert_eq!(n.primary(&Status::Uat), "Review", "case kept for display");
+        assert_eq!(n.lookup("REVIEW"), Some(Status::Uat));
+        assert_eq!(n.lookup("QA"), Some(Status::Uat));
+        assert_eq!(n.lookup("UAT"), Some(Status::Uat), "built-in still read");
+        assert_eq!(
+            n.primary(&Status::Wip),
+            "WIP",
+            "untouched slots stay built-in"
+        );
+    }
+
+    #[test]
+    fn bad_status_names_are_rejected() {
+        let cases: [([Option<&[&str]>; 5], &str); 5] = [
+            ([None, Some(&[]), None, None, None], "empty"),
+            ([None, Some(&["in progress"]), None, None, None], "one word"),
+            ([None, Some(&["unknown"]), None, None, None], "reserved"),
+            (
+                [None, Some(&["DONE"]), None, None, None],
+                "statuses.done and statuses.wip",
+            ),
+            (
+                [Some(&["NEXT"]), Some(&["next"]), None, None, None],
+                "statuses.todo and statuses.wip",
+            ),
+        ];
+        for (slots, needle) in cases {
+            let err = names(slots).expect_err(needle);
+            assert!(err.contains(needle), "{err} should mention {needle}");
+        }
     }
 }

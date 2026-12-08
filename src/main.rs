@@ -82,10 +82,13 @@ CONFIG:
     git         = true | false              consult git for per-plan clean/modified/untracked
     roots       = [\"~/src\"]                 scan roots, ~ allowed
     exclude     = [\"docs/adr\"]              skip paths containing this substring
+    [statuses]                             rename or alias the five statuses:
+    uat = [\"REVIEW\", \"QA\"]                 first is shown and written, all are read
 
 JSON FIELDS:
   path, repo_root, repo_name, rel_path, slug, title,
-  status (TODO/WIP/UAT/DONE/DROPPED/UNKNOWN/other label), status_key
+  status (TODO/WIP/UAT/DONE/DROPPED, or its [statuses] name; UNKNOWN; or the
+  raw value), status_key
   (todo/wip/uat/done/dropped/unknown/other, stable for matching), status_raw
   (exactly as written, e.g. \"#UAT\" or \"ready\"; for an inferred status, the
   body **Status:** text),
@@ -445,6 +448,12 @@ fn main() -> Result<()> {
         eprintln!("plans: {warning}");
     }
     let config = loaded.config;
+    // Before anything parses a status: the journal's undo, the scan, filters.
+    let (status_names, status_warning) = config.status_names();
+    if let Some(warning) = status_warning {
+        eprintln!("plans: {warning}");
+    }
+    plan::set_status_names(status_names);
 
     // Journal commands never touch the corpus, so they run before the scan.
     if let Some(count) = cli.history {
@@ -1123,7 +1132,10 @@ fn copy_handoff(all: &[Plan], selector: &str) -> Result<()> {
 fn settable_status(name: &str) -> Result<Status> {
     match Status::named(name) {
         Some(status) if !matches!(status, Status::Unknown) => Ok(status),
-        _ => bail!("unknown status `{name}`; use todo, wip, uat, done or dropped"),
+        _ => bail!(
+            "unknown status `{name}`; use one of {}",
+            Status::lifecycle_labels()
+        ),
     }
 }
 
@@ -1198,13 +1210,14 @@ fn sweep_command(all: &[Plan], cli: &Cli, config: &Config) -> Result<()> {
         .filter(|plan| plan.has_frontmatter && filters.matches_on(plan, today))
         .collect();
 
-    let note = format!("UAT by silence, {today}");
+    let uat = Status::Uat.label();
+    let note = format!("{uat} by silence, {today}");
     let mut out = String::new();
 
     if !cli.apply {
         for plan in &candidates {
             out.push_str(&format!(
-                "would close {:<12} {}  (UAT, {}d)\n",
+                "would close {:<12} {}  ({uat}, {}d)\n",
                 plan.repo_name,
                 plan.rel_path,
                 plan.age_days(today).unwrap_or_default()
