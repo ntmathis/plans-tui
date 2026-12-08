@@ -15,7 +15,7 @@ use anyhow::Context;
 use chrono::{Local, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::plan::{Plan, Status, set_status_and_date_in_file};
+use crate::plan::{Plan, Status, restore_status_and_date_in_file};
 
 /// The journal is a log, not a cache: on load it is capped to this many lines.
 pub const MAX_LINES: usize = 1000;
@@ -37,8 +37,16 @@ pub struct Entry {
     pub from_updated: Option<String>,
     pub to_status: String,
     pub to_updated: Option<String>,
-    /// `D`, `S` or `cli`.
+    /// `D`, `S`, `cli` or `lint`.
     pub source: String,
+    /// The body `**Status:**` mirror line before the write, ending stripped.
+    /// `None` when the plan had no mirror line (or predates this field).
+    #[serde(default)]
+    pub from_mirror: Option<String>,
+    /// A raw `status:` value restored verbatim on undo, for a lint fix that
+    /// only stripped a `#` (e.g. `#UAT`). `None` for ordinary writes.
+    #[serde(default)]
+    pub undo_status_raw: Option<String>,
 }
 
 impl Entry {
@@ -61,6 +69,8 @@ impl Entry {
             to_status: to_status.label().to_string(),
             to_updated: Some(to_updated.to_string()),
             source: source.to_string(),
+            from_mirror: crate::plan::read_mirror_line(&plan.path).ok().flatten(),
+            undo_status_raw: None,
         }
     }
 
@@ -176,6 +186,20 @@ pub fn batches(entries: &[Entry]) -> Vec<Vec<Entry>> {
     out
 }
 
+/// Replace only the mirror line, for an undo whose entry tracked no
+/// frontmatter change (a lint `--fix` of a mirror mismatch).
+fn restore_mirror_only(path: &Path, line: &str) -> anyhow::Result<()> {
+    let content =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let Some(rewritten) = crate::plan::restore_mirror(&content, line) else {
+        return Ok(());
+    };
+    if rewritten != content {
+        std::fs::write(path, rewritten).with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(())
+}
+
 /// Restore the previous status and `dateUpdated` for the `count` most recent
 /// batches. Reverts are not themselves journaled, so undo cannot be undone
 /// into a loop.
@@ -187,9 +211,26 @@ pub fn revert_batches(path: &Path, count: usize) -> anyhow::Result<RevertReport>
     for batch in batches.iter().rev().take(count) {
         report.batches += 1;
         for entry in batch {
-            let status = Status::parse(&entry.from_status);
-            let date = entry.previous_date();
-            match set_status_and_date_in_file(Path::new(&entry.path), &status, date) {
+            let path = Path::new(&entry.path);
+            let result = match &entry.undo_status_raw {
+                Some(raw) => crate::plan::set_status_raw_in_file(path, raw).and_then(|changed| {
+                    if let Some(line) = &entry.from_mirror {
+                        restore_mirror_only(path, line)?;
+                    }
+                    Ok(changed)
+                }),
+                None => {
+                    let status = Status::parse(&entry.from_status);
+                    let date = entry.previous_date();
+                    restore_status_and_date_in_file(
+                        path,
+                        &status,
+                        date,
+                        entry.from_mirror.as_deref(),
+                    )
+                }
+            };
+            match result {
                 Ok(true) => report.files += 1,
                 Ok(false) => {}
                 Err(err) => report.errors.push(format!("{}: {err}", entry.rel_path)),
@@ -222,6 +263,8 @@ mod tests {
             to_status: to.to_string(),
             to_updated: Some("2026-09-15".to_string()),
             source: "S".to_string(),
+            from_mirror: None,
+            undo_status_raw: None,
         }
     }
 
@@ -339,6 +382,65 @@ mod tests {
         // A second undo has nothing left to revert.
         let again = revert_batches(&path, 1).unwrap();
         assert_eq!(again.files, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revert_restores_the_mirror_line_byte_for_byte() {
+        let path = temp_path("revert-mirror");
+        let dir = path.parent().unwrap().to_path_buf();
+        let plan = dir.join("a.md");
+        let original = "---\nstatus: WIP\ndateUpdated: 2026-01-01\n---\n\n# A\n\n**Status:** WIP (step 1/3) | **Owner:** x | **Updated:** 2026-01-01\n";
+        std::fs::write(&plan, original).unwrap();
+
+        let mut entry = entry("b1", "a.md", "WIP", "DONE", "2026-01-01");
+        entry.path = plan.to_string_lossy().into_owned();
+        entry.from_mirror =
+            Some("**Status:** WIP (step 1/3) | **Owner:** x | **Updated:** 2026-01-01".to_string());
+        append(&path, &[entry]).unwrap();
+
+        crate::plan::set_status_and_date_in_file(
+            &plan,
+            &Status::Done,
+            NaiveDate::from_ymd_opt(2026, 9, 15).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            std::fs::read_to_string(&plan)
+                .unwrap()
+                .contains("**Status:** DONE | **Owner:** x | **Updated:** 2026-09-15")
+        );
+
+        let report = revert_batches(&path, 1).unwrap();
+        assert_eq!(report.files, 1);
+        assert_eq!(std::fs::read_to_string(&plan).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revert_puts_back_a_hash_stripped_by_a_lint_fix() {
+        let path = temp_path("revert-hash");
+        let dir = path.parent().unwrap().to_path_buf();
+        let plan = dir.join("a.md");
+        let original = "---\nstatus: #UAT\ndateUpdated: 2026-01-01\n---\n\n# A\n";
+        std::fs::write(&plan, original).unwrap();
+
+        let mut entry = entry("b1", "a.md", "UAT", "UAT", "2026-01-01");
+        entry.path = plan.to_string_lossy().into_owned();
+        entry.source = "lint".to_string();
+        entry.undo_status_raw = Some("#UAT".to_string());
+        append(&path, &[entry]).unwrap();
+
+        crate::plan::set_status_raw_in_file(&plan, "UAT").unwrap();
+        assert!(
+            std::fs::read_to_string(&plan)
+                .unwrap()
+                .contains("status: UAT")
+        );
+
+        let report = revert_batches(&path, 1).unwrap();
+        assert_eq!(report.files, 1);
+        assert_eq!(std::fs::read_to_string(&plan).unwrap(), original);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

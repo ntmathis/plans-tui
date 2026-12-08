@@ -49,7 +49,7 @@ pub fn git_root_or_cwd() -> PathBuf {
     cwd
 }
 
-/// `apps/notes`, `dotfiles`, `scratch` — the path of the repo
+/// `apps/notes`, `dotfiles`, `scratch`: the path of the repo
 /// relative to the scan root, which is what the user actually recognises.
 fn display_name(dir: &Path, scan_root: &Path) -> String {
     match dir.strip_prefix(scan_root) {

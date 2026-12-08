@@ -1,4 +1,4 @@
-//! `plans` — a global plan dashboard across every repo in `~/src`.
+//! `plans`: a global plan dashboard across every repo in `~/src`.
 //!
 //! Read-only by default: the only write path is the optional status edit (`S`
 //! or `D` in the TUI), which lives behind a confirm prompt.
@@ -16,12 +16,14 @@ mod clipboard;
 mod config;
 mod git;
 mod journal;
+mod lint;
 mod plan;
 mod repo;
 mod scan;
 mod ui;
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -31,13 +33,14 @@ use serde::Serialize;
 
 use crate::app::{AppInit, DateFormat, Filters, GitFilters, GroupBy, RepoColumn, Sort};
 use crate::config::Config;
-use crate::plan::{Plan, Status, set_status_in_file};
+use crate::plan::{Plan, Status};
 
 const EXAMPLES: &str = "\
 EXAMPLES:
   plans                                    TUI over ~/src (live work first)
   plans --here                             TUI over just the current repo
   plans --list                             live work, grouped by status
+  plans | cat                              not a terminal: same as --list
   plansl                                   alias for `plans --list`
   plans --status all --repo notes          one repo, every status, in the TUI
   plans --json | jq '.[].slug'             every plan, machine-readable
@@ -79,10 +82,13 @@ CONFIG:
     git         = true | false              consult git for per-plan clean/modified/untracked
     roots       = [\"~/src\"]                 scan roots, ~ allowed
     exclude     = [\"docs/adr\"]              skip paths containing this substring
+    [statuses]                             rename or alias the five statuses:
+    uat = [\"REVIEW\", \"QA\"]                 first is shown and written, all are read
 
 JSON FIELDS:
   path, repo_root, repo_name, rel_path, slug, title,
-  status (TODO/WIP/UAT/DONE/DROPPED/UNKNOWN/other label), status_key
+  status (TODO/WIP/UAT/DONE/DROPPED, or its [statuses] name; UNKNOWN; or the
+  raw value), status_key
   (todo/wip/uat/done/dropped/unknown/other, stable for matching), status_raw
   (exactly as written, e.g. \"#UAT\" or \"ready\"; for an inferred status, the
   body **Status:** text),
@@ -98,7 +104,8 @@ JSON FIELDS:
 
 MODES (pick at most one): --list, --json, --ndjson, --paths, --count,
 --handoff, --copy, --dupes, --history, --undo, --scan-report.  With none of
-them you get the TUI.
+them you get the TUI, or --list when stdout is not a terminal (piped or
+captured).
 
 STATUS DEFAULTS: machine modes dump everything unless you pass --status or the
 config sets one; --list shows live work (TODO/WIP/UAT); the TUI shows live work
@@ -121,6 +128,7 @@ config sets hide_worktree_dupes = false.";
         "handoff",
         "copy",
         "set_status",
+        "sweep",
         "dupes",
         "history",
         "undo",
@@ -167,7 +175,7 @@ struct Cli {
     dupes: bool,
 
     /// Print one plan's handoff prompt (slug or path). Never touches the
-    /// clipboard, so it is safe to run from an agent.
+    /// clipboard, so it is safe to run from scripts.
     #[arg(long, value_name = "SLUG|PATH")]
     handoff: Option<String>,
 
@@ -175,11 +183,43 @@ struct Cli {
     #[arg(long, value_name = "SLUG|PATH")]
     copy: Option<String>,
 
-    /// Set one plan's status in place. Rewrites only its `status:` and
-    /// `dateUpdated:` lines; refuses a plan with no frontmatter. Statuses:
+    /// Set one plan's status in place. Rewrites its `status:` and
+    /// `dateUpdated:` lines and keeps the body `**Status:**` mirror line in
+    /// sync; refuses a plan with no frontmatter. Statuses:
     /// todo, wip, uat, done, dropped.
     #[arg(long, num_args = 2, value_names = ["SLUG|PATH", "STATUS"])]
     set_status: Option<Vec<String>>,
+
+    /// Parenthetical for the mirror line written by --set-status, e.g.
+    /// "step 2/3". Without it the mirror's existing parenthetical is dropped.
+    #[arg(long, value_name = "TEXT", requires = "set_status")]
+    status_note: Option<String>,
+
+    /// Close every UAT plan whose dateUpdated is at least DAYS days old
+    /// (default: the `stale_days` config key, else 14) as DONE with the
+    /// mirror note `(UAT by silence, <today>)`. Dry-run unless --apply.
+    #[arg(long, value_name = "DAYS", num_args = 0..=1)]
+    sweep: Option<Option<i64>>,
+
+    /// Actually write the --sweep changes, all under one journal batch so a
+    /// single `plans --undo` reverts them.
+    #[arg(long, requires = "sweep")]
+    apply: bool,
+
+    /// Report plan format drift, one `<rel_path>:<line>: <code> <message>`
+    /// line per problem. Exits 1 when there are problems.
+    #[arg(long)]
+    lint: bool,
+
+    /// Repair the fixable --lint findings (hash statuses and mirror
+    /// mismatches). Goes through the status journal, so --undo reverts it.
+    #[arg(long, requires = "lint")]
+    fix: bool,
+
+    /// Also report legacy-plan findings (`no-frontmatter`, `prefix-filename`),
+    /// which are noisy across a large corpus and hidden by default.
+    #[arg(long, requires = "lint")]
+    lint_legacy: bool,
 
     /// Print the last N status-journal entries (default 20).
     #[arg(long, value_name = "N", num_args = 0..=1, default_missing_value = "20")]
@@ -305,6 +345,26 @@ struct Cli {
     config: Option<PathBuf>,
 }
 
+impl Cli {
+    /// True when a flag already picked a non-TUI mode.
+    fn has_mode(&self) -> bool {
+        self.list
+            || self.json
+            || self.ndjson
+            || self.paths
+            || self.count
+            || self.scan_report
+            || self.dupes
+            || self.lint
+            || self.handoff.is_some()
+            || self.copy.is_some()
+            || self.set_status.is_some()
+            || self.sweep.is_some()
+            || self.history.is_some()
+            || self.undo.is_some()
+    }
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum SortArg {
     Updated,
@@ -376,13 +436,24 @@ impl From<RepoColumnArg> for RepoColumn {
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    // No mode and nowhere to draw (piped, captured, run by an agent): behave
+    // like `--list` instead of starting a TUI nobody can see.
+    if !cli.has_mode() && !std::io::stdout().is_terminal() {
+        cli.list = true;
+    }
 
     let loaded = config::load(cli.config.as_deref())?;
     for warning in &loaded.warnings {
         eprintln!("plans: {warning}");
     }
     let config = loaded.config;
+    // Before anything parses a status: the journal's undo, the scan, filters.
+    let (status_names, status_warning) = config.status_names();
+    if let Some(warning) = status_warning {
+        eprintln!("plans: {warning}");
+    }
+    plan::set_status_names(status_names);
 
     // Journal commands never touch the corpus, so they run before the scan.
     if let Some(count) = cli.history {
@@ -421,7 +492,12 @@ fn main() -> Result<()> {
     // Also selector-based, and it writes: it must see the whole corpus rather
     // than the current filter, and it must run before any mode output.
     if let Some(values) = cli.set_status.as_deref() {
-        return set_status_command(&all, values);
+        return set_status_command(&all, values, cli.status_note.as_deref());
+    }
+    // Also writes, and also runs before the display filters: it picks its own
+    // candidates (UAT only) and honors --repo/--since but not --status.
+    if cli.sweep.is_some() {
+        return sweep_command(&all, &cli, &config);
     }
 
     let filters = filters_for(&cli, &config);
@@ -463,6 +539,9 @@ fn main() -> Result<()> {
     }
     if cli.dupes {
         return print_dupes(&selected);
+    }
+    if cli.lint {
+        return lint_command(&selected, cli.fix, cli.lint_legacy);
     }
     if cli.list {
         return print_list(&all, &selected, &filters, &cli, group_by, strip_slug_date);
@@ -523,7 +602,9 @@ fn filters_for(cli: &Cli, config: &Config) -> Filters {
                     .collect(),
             ),
             None if cli.list => Filters::live_for_list().statuses,
-            None if cli.json || cli.ndjson || cli.paths || cli.count || cli.dupes => None,
+            None if cli.json || cli.ndjson || cli.paths || cli.count || cli.dupes || cli.lint => {
+                None
+            }
             None => Filters::live().statuses,
         },
     };
@@ -748,7 +829,7 @@ fn print_count(plans: &[&Plan]) -> Result<()> {
 }
 
 /// `--scan-report`: what discovery found and why. The review surface for the
-/// broader tiers — run it once, add `exclude` entries for anything that is not
+/// broader tiers; run it once, add `exclude` entries for anything that is not
 /// actually a plan.
 fn print_scan_report(roots: &[PathBuf]) -> Result<()> {
     let started = std::time::Instant::now();
@@ -769,7 +850,7 @@ fn print_scan_report(roots: &[PathBuf]) -> Result<()> {
 
     let noun = if roots.len() == 1 { "root" } else { "roots" };
     let mut out = format!(
-        "scanned {} {noun} in {:.2}s — {} plans (dir {dirs}, dated {dated}, frontmatter {frontmatter})\n",
+        "scanned {} {noun} in {:.2}s: {} plans (dir {dirs}, dated {dated}, frontmatter {frontmatter})\n",
         roots.len(),
         elapsed.as_secs_f64(),
         scan.plans.len(),
@@ -852,7 +933,7 @@ fn relative_to_roots(path: &Path, roots: &[PathBuf]) -> String {
 
 /// `--dupes`: group the filtered plans by content hash and print every group
 /// with more than one member, the canonical path first and its copies indented.
-/// Byte-identical only — near-duplicates are a different problem.
+/// Byte-identical only; near-duplicates are a different problem.
 fn print_dupes(plans: &[&Plan]) -> Result<()> {
     let mut groups: BTreeMap<&str, Vec<&Plan>> = BTreeMap::new();
     for plan in plans {
@@ -984,7 +1065,7 @@ fn display_slug(plan: &Plan, strip_slug_date: bool) -> &str {
     }
 }
 
-/// `(hiding 174 DONE / 3 DROPPED — pass --status all)`.
+/// `(hiding 174 DONE / 3 DROPPED; pass --status all)`.
 fn hidden_footer(all: &[Plan], filters: &Filters) -> Option<String> {
     let statuses = filters.statuses.as_ref()?;
     let mut counts: BTreeMap<u8, (String, usize)> = BTreeMap::new();
@@ -1004,10 +1085,7 @@ fn hidden_footer(all: &[Plan], filters: &Filters) -> Option<String> {
         .values()
         .map(|(label, n)| format!("{n} {label}"))
         .collect();
-    Some(format!(
-        "(hiding {} — pass --status all)",
-        parts.join(" / ")
-    ))
+    Some(format!("(hiding {}; pass --status all)", parts.join(" / ")))
 }
 
 /// The prompt `--handoff` and `--copy` share: the plan's own block, or a
@@ -1028,7 +1106,7 @@ fn print_handoff(all: &[Plan], selector: &str) -> Result<()> {
     }
     emit(&out);
     if synthesized {
-        eprintln!("plans: no Handoff Prompt in {selector} — synthesized one (nothing copied)");
+        eprintln!("plans: no Handoff Prompt in {selector}; synthesized one (nothing copied)");
     }
     Ok(())
 }
@@ -1041,7 +1119,7 @@ fn copy_handoff(all: &[Plan], selector: &str) -> Result<()> {
     }
     emit(&out);
     if synthesized {
-        eprintln!("plans: no Handoff Prompt in {selector} — synthesized one");
+        eprintln!("plans: no Handoff Prompt in {selector}; synthesized one");
     }
     if !clipboard::copy(&prompt) {
         eprintln!("plans: pbcopy unavailable; prompt printed to stdout only");
@@ -1054,20 +1132,29 @@ fn copy_handoff(all: &[Plan], selector: &str) -> Result<()> {
 fn settable_status(name: &str) -> Result<Status> {
     match Status::named(name) {
         Some(status) if !matches!(status, Status::Unknown) => Ok(status),
-        _ => bail!("unknown status `{name}`; use todo, wip, uat, done or dropped"),
+        _ => bail!(
+            "unknown status `{name}`; use one of {}",
+            Status::lifecycle_labels()
+        ),
     }
 }
 
 /// `--set-status <SLUG|PATH> <STATUS>`: the one command that writes. The splice
 /// itself is `plan::set_status_in_file`, the same path the TUI's `S`/`D` use, so
 /// the two front ends cannot disagree about what gets rewritten.
-fn set_status_command(all: &[Plan], values: &[String]) -> Result<()> {
+fn set_status_command(all: &[Plan], values: &[String], note: Option<&str>) -> Result<()> {
     let [selector, status_name] = values else {
         bail!("--set-status needs a plan (slug or path) and a status");
     };
     let target = settable_status(status_name)?;
     let plan = find_plan(all, selector)?;
-    if plan.status == target {
+    let from = plan.status.label().to_string();
+    let today = Local::now().date_naive();
+    // Journal first (best-effort), then write: the entry has to describe the
+    // file *before* the edit.
+    let entry = journal::Entry::from_write(&journal::new_batch(), plan, &target, today, "cli");
+    let changed = crate::plan::set_status_with_note_in_file(&plan.path, &target, today, note)?;
+    if !changed {
         emit(&format!(
             "{} is already {}\n",
             plan.rel_path,
@@ -1075,12 +1162,6 @@ fn set_status_command(all: &[Plan], values: &[String]) -> Result<()> {
         ));
         return Ok(());
     }
-    let from = plan.status.label().to_string();
-    let today = Local::now().date_naive();
-    // Journal first (best-effort), then write: the entry has to describe the
-    // file *before* the edit.
-    let entry = journal::Entry::from_write(&journal::new_batch(), plan, &target, today, "cli");
-    set_status_in_file(&plan.path, &target, today)?;
     journal_note(&entry);
     emit(&format!(
         "{}: {} -> {}\n",
@@ -1088,6 +1169,203 @@ fn set_status_command(all: &[Plan], values: &[String]) -> Result<()> {
         from,
         target.label()
     ));
+    Ok(())
+}
+
+/// The `--sweep` age cutoff: its own value, then the config key, then 14.
+fn resolve_sweep_days(cli: &Cli, config: &Config) -> i64 {
+    match cli.sweep {
+        Some(Some(days)) => days.max(0),
+        _ => config.stale_days.unwrap_or(14).max(0),
+    }
+}
+
+/// `--sweep [DAYS] [--apply]`: close stale UAT plans as DONE with the mirror
+/// note `(UAT by silence, <today>)`. Dry-run prints the candidates; --apply
+/// writes them all under one journal batch, so one `--undo` reverts the sweep.
+fn sweep_command(all: &[Plan], cli: &Cli, config: &Config) -> Result<()> {
+    let days = resolve_sweep_days(cli, config);
+    let today = Local::now().date_naive();
+
+    // The usual filters minus --status: a sweep only ever touches UAT, and it
+    // never writes into a worktree copy or a non-canonical duplicate.
+    let mut filters = filters_for(cli, config);
+    filters.statuses = Some([Status::Uat].into_iter().collect());
+    filters.stale_days = Some(days);
+    filters.canonical_only = true;
+    filters.hide_worktree_copies = true;
+
+    let mut skipped = 0usize;
+    for plan in all {
+        if plan.status == Status::Uat
+            && plan.age_days(today).is_some_and(|age| age >= days)
+            && (!plan.has_frontmatter || !plan.is_canonical() || plan.is_worktree_copy())
+        {
+            skipped += 1;
+        }
+    }
+
+    let candidates: Vec<&Plan> = all
+        .iter()
+        .filter(|plan| plan.has_frontmatter && filters.matches_on(plan, today))
+        .collect();
+
+    let uat = Status::Uat.label();
+    let note = format!("{uat} by silence, {today}");
+    let mut out = String::new();
+
+    if !cli.apply {
+        for plan in &candidates {
+            out.push_str(&format!(
+                "would close {:<12} {}  ({uat}, {}d)\n",
+                plan.repo_name,
+                plan.rel_path,
+                plan.age_days(today).unwrap_or_default()
+            ));
+        }
+        out.push_str(&format!(
+            "{} plans; re-run with --apply\n",
+            candidates.len()
+        ));
+        if skipped > 0 {
+            out.push_str(&format!(
+                "{skipped} skipped (no frontmatter, worktree copy or duplicate)\n"
+            ));
+        }
+        emit(&out);
+        return Ok(());
+    }
+
+    let batch = journal::new_batch();
+    let mut entries: Vec<journal::Entry> = Vec::new();
+    let mut closed = 0usize;
+    for plan in &candidates {
+        let entry = journal::Entry::from_write(&batch, plan, &Status::Done, today, "sweep");
+        match crate::plan::set_status_with_note_in_file(
+            &plan.path,
+            &Status::Done,
+            today,
+            Some(&note),
+        ) {
+            Ok(true) => {
+                entries.push(entry);
+                closed += 1;
+            }
+            Ok(false) => {}
+            Err(err) => eprintln!("plans: {}: {err}", plan.rel_path),
+        }
+    }
+    if let Some(path) = journal::default_path()
+        && let Err(err) = journal::append(&path, &entries)
+    {
+        eprintln!("plans: plans closed but journal not updated: {err}");
+    }
+    out.push_str(&format!("closed {closed} plans (plans --undo reverts)\n"));
+    if skipped > 0 {
+        out.push_str(&format!(
+            "{skipped} skipped (no frontmatter, worktree copy or duplicate)\n"
+        ));
+    }
+    emit(&out);
+    Ok(())
+}
+
+/// Findings that only legacy plans produce: no YAML frontmatter, or a
+/// `TODO-`/`WIP-`/… status prefix in the filename. Hidden unless
+/// `--lint-legacy`.
+fn is_legacy_issue(code: &str) -> bool {
+    matches!(code, "no-frontmatter" | "prefix-filename")
+}
+
+/// `--lint [--fix]`: one line per finding, grouped by repo. Exit 1 when a
+/// non-warning problem remains.
+fn lint_command(plans: &[&Plan], fix: bool, legacy: bool) -> Result<()> {
+    let today = Local::now().date_naive();
+    let batch = journal::new_batch();
+    let mut entries: Vec<journal::Entry> = Vec::new();
+    let mut groups: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    let mut problems = 0usize;
+    let mut hidden_legacy = 0usize;
+
+    for plan in plans {
+        let apply = fix;
+        let mut fixed_lines: Vec<String> = Vec::new();
+        if apply {
+            // Describe the file before the write, for --undo.
+            let entry = journal::Entry::from_write(&batch, plan, &plan.status, today, "lint");
+            match lint::fix_file(&plan.rel_path, &plan.slug, &plan.path, &plan.status) {
+                Ok(fixed) if !fixed.is_empty() => {
+                    for issue in &fixed {
+                        fixed_lines.push(format!(
+                            "{}:{}: {} fixed: {}",
+                            issue.rel_path, issue.line, issue.code, issue.message
+                        ));
+                    }
+                    entries.push(entry);
+                }
+                Ok(_) => {}
+                Err(err) => eprintln!("plans: {}: {err}", plan.rel_path),
+            }
+        }
+
+        let content = match std::fs::read_to_string(&plan.path) {
+            Ok(content) => content,
+            Err(err) => {
+                eprintln!("plans: {}: {err}", plan.rel_path);
+                continue;
+            }
+        };
+        let lines = groups.entry(plan.repo_root.clone()).or_default();
+        lines.extend(fixed_lines);
+        for issue in lint::check(&plan.rel_path, &plan.slug, &content) {
+            if !legacy && is_legacy_issue(issue.code) {
+                hidden_legacy += 1;
+                continue;
+            }
+            if !issue.warning {
+                problems += 1;
+            }
+            lines.push(format!(
+                "{}:{}: {} {}{}",
+                issue.rel_path,
+                issue.line,
+                issue.code,
+                issue.message,
+                if issue.warning { " (warning)" } else { "" }
+            ));
+        }
+    }
+
+    let mut out = String::new();
+    for (repo, lines) in &groups {
+        if lines.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("{}:\n", repo.display()));
+        for line in lines {
+            out.push_str(&format!("  {line}\n"));
+        }
+    }
+    if out.is_empty() && hidden_legacy == 0 {
+        out.push_str("(no lint problems)\n");
+    }
+    if hidden_legacy > 0 {
+        out.push_str(&format!(
+            "({hidden_legacy} legacy findings hidden; --lint-legacy to show)\n"
+        ));
+    }
+    emit(&out);
+
+    if !entries.is_empty() {
+        if let Some(path) = journal::default_path() {
+            if let Err(err) = journal::append(&path, &entries) {
+                eprintln!("plans: fixes written but journal not updated: {err}");
+            }
+        }
+    }
+    if problems > 0 {
+        std::process::exit(1);
+    }
     Ok(())
 }
 
@@ -1195,6 +1473,43 @@ mod tests {
     use clap::Parser;
 
     #[test]
+    fn has_mode_is_false_only_for_the_tui() {
+        assert!(!Cli::try_parse_from(["plans"]).unwrap().has_mode());
+        assert!(
+            !Cli::try_parse_from(["plans", "--here", "--status", "all"])
+                .unwrap()
+                .has_mode()
+        );
+        for flag in [
+            "--list",
+            "--json",
+            "--ndjson",
+            "--paths",
+            "--count",
+            "--dupes",
+            "--lint",
+            "--scan-report",
+            "--history",
+            "--undo",
+        ] {
+            assert!(
+                Cli::try_parse_from(["plans", flag]).unwrap().has_mode(),
+                "{flag}"
+            );
+        }
+        assert!(
+            Cli::try_parse_from(["plans", "--handoff", "x"])
+                .unwrap()
+                .has_mode()
+        );
+        assert!(
+            Cli::try_parse_from(["plans", "--set-status", "x", "done"])
+                .unwrap()
+                .has_mode()
+        );
+    }
+
+    #[test]
     fn stale_is_optional_valued() {
         let absent = Cli::try_parse_from(["plans"]).unwrap();
         assert_eq!(absent.stale, None);
@@ -1204,6 +1519,192 @@ mod tests {
 
         let valued = Cli::try_parse_from(["plans", "--stale", "30"]).unwrap();
         assert_eq!(valued.stale, Some(Some(30)));
+    }
+
+    use crate::app::tests::plan;
+
+    fn statuses(set: &[Status]) -> Option<std::collections::HashSet<Status>> {
+        Some(set.iter().cloned().collect())
+    }
+
+    #[test]
+    fn json_rows_field_names_are_stable() {
+        let mut p = plan("a-widget", Status::Wip, "dotfiles", "2026-11-19", "Widget");
+        p.rel_path = "docs/plans/a-widget.md".to_string();
+        p.has_handoff = true;
+
+        let value = serde_json::to_value(json_rows(&[&p], None)).unwrap();
+        let row = value[0].as_object().unwrap();
+        let keys: std::collections::BTreeSet<&str> = row.keys().map(String::as_str).collect();
+        let expected: std::collections::BTreeSet<&str> = [
+            "path",
+            "repo_root",
+            "repo_name",
+            "rel_path",
+            "slug",
+            "title",
+            "status",
+            "status_key",
+            "status_raw",
+            "status_inferred",
+            "date_created",
+            "date_updated",
+            "age_days",
+            "content_hash",
+            "duplicate_of",
+            "worktree",
+            "git_status",
+            "tags",
+            "owner",
+            "has_handoff",
+            "has_frontmatter",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(keys, expected);
+
+        assert_eq!(row["status_key"], "wip");
+        assert_eq!(row["has_handoff"], true);
+        assert!(row["git_status"].is_null());
+        assert_eq!(row["date_updated"], "2026-11-19");
+        assert_eq!(row["rel_path"], "docs/plans/a-widget.md");
+    }
+
+    #[test]
+    fn find_plan_resolves_slug_path_and_fragment() {
+        let a = plan("a-widget", Status::Wip, "dotfiles", "2026-11-19", "Widget");
+        let b = plan("b-other", Status::Done, "scratch", "2026-11-18", "Other");
+        let all = vec![a, b];
+
+        assert_eq!(find_plan(&all, "a-widget").unwrap().slug, "a-widget");
+        assert_eq!(
+            find_plan(&all, "docs/plans/b-other.md").unwrap().repo_name,
+            "scratch"
+        );
+        // A trailing fragment of the absolute path finds the same plan.
+        let fragment = format!("{}/a-widget.md", "dotfiles");
+        assert_eq!(find_plan(&all, &fragment).unwrap().slug, "a-widget");
+    }
+
+    #[test]
+    fn find_plan_rejects_missing_and_ambiguous() {
+        let all = vec![
+            plan("same", Status::Wip, "one", "2026-11-19", "One"),
+            plan("same", Status::Done, "two", "2026-11-19", "Two"),
+        ];
+        let missing = find_plan(&all, "nope").unwrap_err().to_string();
+        assert!(missing.contains("no plan matches"), "{missing}");
+
+        let ambiguous = find_plan(&all, "same").unwrap_err().to_string();
+        assert!(ambiguous.contains("matches 2 plans"), "{ambiguous}");
+    }
+
+    #[test]
+    fn hidden_footer_counts_hidden_statuses() {
+        let all = vec![
+            plan("a", Status::Done, "repo", "2026-11-01", "A"),
+            plan("b", Status::Done, "repo", "2026-11-01", "B"),
+            plan("c", Status::Dropped, "repo", "2026-11-01", "C"),
+            plan("d", Status::Wip, "repo", "2026-11-01", "D"),
+        ];
+        let filters = Filters {
+            statuses: statuses(&[Status::Todo, Status::Wip, Status::Uat]),
+            ..Filters::default()
+        };
+        assert_eq!(
+            hidden_footer(&all, &filters).as_deref(),
+            Some("(hiding 2 DONE / 1 DROPPED; pass --status all)")
+        );
+
+        let everything = Filters::default();
+        assert!(hidden_footer(&all, &everything).is_none());
+
+        let only_live = Filters {
+            statuses: statuses(&[Status::Done, Status::Dropped, Status::Wip]),
+            ..Filters::default()
+        };
+        assert!(hidden_footer(&all, &only_live).is_none());
+    }
+
+    #[test]
+    fn truncate_counts_chars_and_adds_ellipsis() {
+        assert_eq!(truncate("abc", 5), "abc");
+        assert_eq!(truncate("abcdef", 4), "abc…");
+        let wide = truncate("héllo wörld", 6);
+        assert_eq!(wide.chars().count(), 6);
+        assert!(wide.ends_with('…'));
+    }
+
+    #[test]
+    fn parse_date_accepts_iso_and_trims() {
+        assert_eq!(
+            parse_date(" 2026-11-19 ").unwrap(),
+            chrono::NaiveDate::from_ymd_opt(2026, 11, 19).unwrap()
+        );
+        let err = parse_date("11/19/2026").unwrap_err().to_string();
+        assert!(err.contains("YYYY-MM-DD"), "{err}");
+    }
+
+    #[test]
+    fn friendly_time_formats_rfc3339_or_echoes() {
+        assert_eq!(
+            friendly_time("2026-11-19T10:30:00-06:00"),
+            "2026-11-19 10:30"
+        );
+        assert_eq!(friendly_time("garbage"), "garbage");
+    }
+
+    #[test]
+    fn relative_to_roots_strips_the_longest_root() {
+        let roots = vec![PathBuf::from("/a"), PathBuf::from("/a/b")];
+        assert_eq!(relative_to_roots(Path::new("/a/b/c.md"), &roots), "c.md");
+        assert_eq!(
+            relative_to_roots(Path::new("/elsewhere/c.md"), &roots),
+            "/elsewhere/c.md"
+        );
+    }
+
+    #[test]
+    fn stale_resolution_precedence() {
+        let config = Config::default();
+        let cli = Cli::try_parse_from(["plans"]).unwrap();
+        assert_eq!(resolve_stale_days(&cli, &config), None);
+
+        let cli = Cli::try_parse_from(["plans", "--stale"]).unwrap();
+        assert_eq!(resolve_stale_days(&cli, &config), Some(14));
+
+        let cli = Cli::try_parse_from(["plans", "--stale", "3"]).unwrap();
+        assert_eq!(resolve_stale_days(&cli, &config), Some(3));
+
+        let config = Config {
+            stale_days: Some(30),
+            ..Config::default()
+        };
+        let cli = Cli::try_parse_from(["plans", "--stale"]).unwrap();
+        assert_eq!(resolve_stale_days(&cli, &config), Some(30));
+
+        let cli = Cli::try_parse_from(["plans"]).unwrap();
+        assert_eq!(resolve_stale_marker(&cli, &config), 30);
+    }
+
+    #[test]
+    fn filters_for_status_defaults_per_mode() {
+        let config = Config::default();
+
+        let json = Cli::try_parse_from(["plans", "--json"]).unwrap();
+        assert_eq!(filters_for(&json, &config).statuses, None);
+
+        let list = Cli::try_parse_from(["plans", "--list"]).unwrap();
+        assert_eq!(
+            filters_for(&list, &config).statuses,
+            Filters::live_for_list().statuses
+        );
+
+        let all = Cli::try_parse_from(["plans", "--status", "all"]).unwrap();
+        assert_eq!(
+            filters_for(&all, &config).statuses,
+            app::parse_statuses("all").unwrap()
+        );
     }
 
     #[test]

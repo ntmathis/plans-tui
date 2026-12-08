@@ -1296,7 +1296,7 @@ impl App {
             .iter()
             .any(|index| self.plans[*index].has_frontmatter)
         {
-            self.toast("no frontmatter — refusing to invent one");
+            self.toast("no frontmatter, refusing to invent one");
             return;
         }
         self.status_edit = Some(StatusEdit {
@@ -1701,10 +1701,10 @@ pub fn split_from_pointer(body: Rect, axis: SplitAxis, column: u16, row: u16) ->
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn plan(slug: &str, status: Status, repo: &str, date: &str, title: &str) -> Plan {
+    pub(crate) fn plan(slug: &str, status: Status, repo: &str, date: &str, title: &str) -> Plan {
         let date = NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap();
         Plan {
             path: PathBuf::from(format!("/tmp/{repo}/{slug}.md")),

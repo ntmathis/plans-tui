@@ -31,7 +31,9 @@ const PAGE_LINES: isize = 10;
 
 // Column budget, in display cells.
 const MARKER_W: usize = 2;
-const STATUS_W: usize = 7;
+/// The status column's minimum width: `DROPPED`. Longer configured names
+/// widen it; see [`status_width`].
+const STATUS_MIN_W: usize = 7;
 const REPO_W: usize = 18;
 const SLUG_W: usize = 32;
 const GLYPH_W: usize = 2;
@@ -45,7 +47,11 @@ const REPO_MIN_WIDTH: usize = 58;
 /// off so the terminal keeps its own text selection.
 pub fn run(init: AppInit) -> anyhow::Result<()> {
     let mouse = init.mouse;
-    let mut terminal = ratatui::init();
+    let mut terminal = ratatui::try_init().map_err(|err| {
+        anyhow::anyhow!(
+            "cannot start the TUI ({err}); use --list, --json or --paths for non-interactive output"
+        )
+    })?;
     // ratatui::init() has already installed its restore-on-panic hook; ours
     // runs first and turns mouse reporting back off before it does.
     if mouse {
@@ -358,10 +364,10 @@ fn copy_handoff(app: &mut App) {
     let prompts: Vec<String> = targets.iter().filter_map(|i| app.handoff_for(*i)).collect();
     if prompts.is_empty() {
         app.toast(if targets.len() == 1 {
-            "no Handoff Prompt in this plan — press Y to synthesize".to_string()
+            "no Handoff Prompt in this plan; press Y to synthesize".to_string()
         } else {
             format!(
-                "no Handoff Prompts in the {} selected plans — press Y to synthesize",
+                "no Handoff Prompts in the {} selected plans; press Y to synthesize",
                 targets.len()
             )
         });
@@ -428,14 +434,14 @@ fn copy_text(app: &mut App, text: &str, noun: &str) {
         ));
     } else {
         // No pbcopy: the text still has to reach the user somehow.
-        app.toast(format!("pbcopy unavailable — {noun} printed below"));
+        app.toast(format!("pbcopy unavailable; {noun} printed below"));
         eprintln!("{text}");
     }
 }
 
 /// `e`: suspend the TUI, run `$EDITOR`, then take the terminal back. Always
-/// the cursor plan, never the whole selection — a bulk `e` would be a
-/// footgun — and the toast says so when a selection was ignored.
+/// the cursor plan, never the whole selection (a bulk `e` would be a
+/// footgun), and the toast says so when a selection was ignored.
 fn open_in_editor(app: &mut App, terminal: &mut DefaultTerminal) -> anyhow::Result<()> {
     let Some(path) = app.selected_plan_path() else {
         app.toast("select a plan first");
@@ -446,7 +452,7 @@ fn open_in_editor(app: &mut App, terminal: &mut DefaultTerminal) -> anyhow::Resu
         .or_else(|_| std::env::var("VISUAL"))
         .unwrap_or_else(|_| "vi".to_string());
 
-    // Hand the terminal back completely — including mouse reporting, which
+    // Hand the terminal back completely, including mouse reporting, which
     // would otherwise keep the editor from receiving clicks.
     if app.mouse {
         disable_mouse();
@@ -636,10 +642,10 @@ fn draw_list(frame: &mut Frame, area: Rect, app: &mut App) {
     if app.rows.is_empty() {
         // Never leave a blank pane: say why it is blank.
         let message = if app.query.trim().is_empty() {
-            "  (no plans match the current filter — press a to include every status)".to_string()
+            "  (no plans match the current filter; press a to include every status)".to_string()
         } else {
             format!(
-                "  (nothing matches `{}` — esc clears the search, a shows every status)",
+                "  (nothing matches `{}`; esc clears the search, a shows every status)",
                 app.query.trim()
             )
         };
@@ -818,7 +824,7 @@ fn plan_line(plan: &Plan, options: RowOptions) -> Line<'static> {
         Span::styled("●", status_style),
         Span::raw(" "),
         Span::styled(
-            pad_right(status_column_label(&plan.status), STATUS_W),
+            pad_right(status_column_label(&plan.status), status_width()),
             status_style,
         ),
         Span::raw(" "),
@@ -995,7 +1001,7 @@ fn draw_detail(frame: &mut Frame, area: Rect, app: &mut App) {
         Some(detail) => {
             if detail.handoff.is_none() {
                 lines.push(Line::from(Span::styled(
-                    "no ## Handoff Prompt — press Y to synthesize one",
+                    "no ## Handoff Prompt; press Y to synthesize one",
                     Style::new().fg(Color::Yellow),
                 )));
                 lines.push(Line::raw(""));
@@ -1087,6 +1093,18 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_help(frame: &mut Frame, area: Rect, app: &App) {
+    let toggle_help = format!(
+        "toggle {} / UNKNOWN",
+        Status::lifecycle()
+            .iter()
+            .map(Status::label)
+            .collect::<Vec<_>>()
+            .join(" / ")
+    );
+    let done_help = format!(
+        "mark the selection {} (asks to confirm)",
+        Status::Done.label()
+    );
     let mut lines: Vec<Line> = [
         ("j / k, ↓ / ↑", "move selection"),
         ("v", "toggle select mode (selects the cursor row)"),
@@ -1110,8 +1128,8 @@ fn draw_help(frame: &mut Frame, area: Rect, app: &App) {
         ),
         ("Tab", "toggle the detail pane"),
         ("/", "fuzzy filter · Enter commits · Esc clears"),
-        ("1–6", "toggle TODO / WIP / UAT / DONE / DROPPED / UNKNOWN"),
-        ("D", "mark the selection #DONE (asks to confirm)"),
+        ("1-6", toggle_help.as_str()),
+        ("D", done_help.as_str()),
         ("a", "show every status"),
         ("s", "cycle grouping: status → repo → week → none"),
         ("x", "hide / show duplicate copies"),
@@ -1163,14 +1181,14 @@ fn draw_help(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(
         Paragraph::new(lines).block(
             Block::bordered()
-                .title(" plans — help ")
+                .title(" plans: help ")
                 .border_style(Style::new().fg(Color::Yellow)),
         ),
         popup,
     );
 }
 
-/// The `S` modal. Deliberately shows exactly what will be written — and, when
+/// The `S` modal. Deliberately shows exactly what will be written and, when
 /// several plans are selected, names them (up to a handful) and says how many
 /// will be skipped for having no frontmatter.
 fn draw_status_edit(frame: &mut Frame, area: Rect, app: &App) {
@@ -1225,7 +1243,7 @@ fn draw_status_edit(frame: &mut Frame, area: Rect, app: &App) {
         )));
     }
     lines.push(Line::from(Span::styled(
-        "  esc: cancel — filenames are never touched",
+        "  esc: cancel; filenames are never touched",
         Style::new().fg(Color::DarkGray),
     )));
 
@@ -1294,13 +1312,13 @@ struct Columns {
 /// Columns are dropped in order of usefulness: the title goes first, then the
 /// repo, so a 60-column terminal still shows status, date and slug.
 ///
-/// `hide_repo` is the one thing width cannot decide — when the list is already
+/// `hide_repo` is the one thing width cannot decide: when the list is already
 /// grouped by repo, repeating the name on every row is noise.
 fn columns(width: usize, hide_repo: bool, date_width: usize, show_git: bool) -> Columns {
     let show_repo = !hide_repo && width >= REPO_MIN_WIDTH;
     let show_title = width >= TITLE_MIN_WIDTH;
 
-    let mut fixed = MARKER_W + 1 + STATUS_W + 1 + date_width + 1 + GLYPH_W;
+    let mut fixed = MARKER_W + 1 + status_width() + 1 + date_width + 1 + GLYPH_W;
     if show_git {
         fixed += GIT_W + 1;
     }
@@ -1347,6 +1365,17 @@ fn status_column_label(status: &Status) -> &str {
         Status::Other(_) => "OTHER",
         other => other.label(),
     }
+}
+
+/// The status column width: wide enough for every lifecycle label, which a
+/// `[statuses]` rename can lengthen.
+fn status_width() -> usize {
+    Status::lifecycle()
+        .iter()
+        .map(|status| UnicodeWidthStr::width(status.label()))
+        .max()
+        .unwrap_or(0)
+        .max(STATUS_MIN_W)
 }
 
 fn pad_right(text: &str, width: usize) -> String {

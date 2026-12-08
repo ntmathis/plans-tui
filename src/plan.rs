@@ -5,6 +5,7 @@
 //! `YYYY-MM-DD` filename prefix (falling back to the filesystem mtime).
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::SystemTime;
 
 use anyhow::Context;
@@ -46,47 +47,53 @@ impl Status {
             }
         }
         let t = t.trim_start_matches('#').trim();
-        match t.to_ascii_uppercase().as_str() {
-            "" => Status::Unknown,
-            "TODO" => Status::Todo,
-            "WIP" => Status::Wip,
-            "UAT" => Status::Uat,
-            "DONE" => Status::Done,
-            "DROPPED" => Status::Dropped,
-            other => Status::Other(other.to_string()),
+        let upper = t.to_ascii_uppercase();
+        if upper.is_empty() {
+            return Status::Unknown;
         }
+        status_names()
+            .lookup(&upper)
+            .unwrap_or(Status::Other(upper))
     }
 
-    /// The five statuses reachable from `--status` and the `1`-`5` keys,
-    /// plus `unknown` for scripting.
+    /// The five statuses reachable from `--status` and the `1`-`5` keys (by
+    /// built-in or configured name), plus `unknown` for scripting. `all` is
+    /// handled by callers as "no filter" and is `None` here.
     pub fn named(name: &str) -> Option<Self> {
-        let t = name.trim().trim_start_matches('#');
-        match t.to_ascii_uppercase().as_str() {
-            "TODO" => Some(Status::Todo),
-            "WIP" => Some(Status::Wip),
-            "UAT" => Some(Status::Uat),
-            "DONE" => Some(Status::Done),
-            "DROPPED" => Some(Status::Dropped),
-            "UNKNOWN" => Some(Status::Unknown),
-            "ALL" => None, // handled by callers as "no filter"
-            _ => None,
+        let upper = name.trim().trim_start_matches('#').to_ascii_uppercase();
+        if upper == "UNKNOWN" {
+            return Some(Status::Unknown);
         }
+        status_names().lookup(&upper)
     }
 
+    /// The name shown and written for this status: the configured primary
+    /// name for a lifecycle status, the raw value for `Other`.
     pub fn label(&self) -> &str {
         match self {
-            Status::Todo => "TODO",
-            Status::Wip => "WIP",
-            Status::Uat => "UAT",
-            Status::Done => "DONE",
-            Status::Dropped => "DROPPED",
             Status::Other(s) => s.as_str(),
             Status::Unknown => "UNKNOWN",
+            lifecycle => status_names().primary(lifecycle),
         }
+    }
+
+    /// Position in [`Status::lifecycle`], `None` for `Other`/`Unknown`.
+    fn slot(&self) -> Option<usize> {
+        Self::lifecycle().iter().position(|s| s == self)
+    }
+
+    /// The lifecycle labels joined with `/`, e.g. `TODO/WIP/UAT/DONE/DROPPED`,
+    /// for messages that list what is accepted.
+    pub fn lifecycle_labels() -> String {
+        Self::lifecycle()
+            .iter()
+            .map(Status::label)
+            .collect::<Vec<_>>()
+            .join("/")
     }
 
     /// Stable lowercase key for machine consumers. `Other` collapses to
-    /// `other` — the raw value is in `status_raw`.
+    /// `other`; the raw value is in `status_raw`.
     pub fn key(&self) -> &'static str {
         match self {
             Status::Todo => "todo",
@@ -131,6 +138,130 @@ impl Status {
     pub fn is_lifecycle(&self) -> bool {
         Self::lifecycle().contains(self)
     }
+}
+
+/// The built-in name of each lifecycle status, in [`Status::lifecycle`] order.
+const BUILTIN_NAMES: [&str; 5] = ["TODO", "WIP", "UAT", "DONE", "DROPPED"];
+
+/// The config's `[statuses]` keys, in [`Status::lifecycle`] order.
+pub const STATUS_KEYS: [&str; 5] = ["todo", "wip", "uat", "done", "dropped"];
+
+/// Names that already mean something else (`--status unknown`, `--status
+/// all`, the `OTHER` column label), so a status cannot be called that.
+const RESERVED_NAMES: [&str; 3] = ["UNKNOWN", "OTHER", "ALL"];
+
+/// The spellings of the five lifecycle statuses: the config's `[statuses]`
+/// table, or the built-in `TODO`/`WIP`/`UAT`/`DONE`/`DROPPED`.
+///
+/// Each status has one primary name, which is displayed and written by
+/// `--set-status`, `--sweep` and the TUI, plus aliases that are read as that
+/// status. The built-in name is always accepted as an alias, so plans written
+/// before a rename keep their status. What a status *means* (live or archive,
+/// swept, stale) never changes; only its name does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusNames {
+    /// Per slot: the name displayed and written, case as configured.
+    primary: [String; 5],
+    /// Per slot: every accepted spelling, uppercased.
+    accepted: [Vec<String>; 5],
+}
+
+impl Default for StatusNames {
+    fn default() -> Self {
+        Self {
+            primary: BUILTIN_NAMES.map(str::to_string),
+            accepted: BUILTIN_NAMES.map(|name| vec![name.to_string()]),
+        }
+    }
+}
+
+impl StatusNames {
+    /// Build from one optional name list per slot, in [`STATUS_KEYS`] order;
+    /// `None` keeps the built-in name. The first name in a list is the
+    /// primary. Rejects empty lists, names that are not a single word of
+    /// letters, digits, `-` or `_` (the mirror-line parser stops at anything
+    /// else), reserved names, and a name claimed by two statuses.
+    pub fn new(slots: [Option<&[String]>; 5]) -> Result<Self, String> {
+        let mut names = Self::default();
+        // Every accepted name and the slot that owns it, built-ins included,
+        // so `wip = ["DONE"]` is caught as a clash with `done`.
+        let mut owner: Vec<(String, usize)> = BUILTIN_NAMES
+            .iter()
+            .enumerate()
+            .map(|(slot, name)| (name.to_string(), slot))
+            .collect();
+        for (slot, list) in slots.iter().enumerate() {
+            let Some(list) = list else { continue };
+            let key = STATUS_KEYS[slot];
+            if list.is_empty() {
+                return Err(format!(
+                    "statuses.{key} is empty; remove it to keep {}",
+                    BUILTIN_NAMES[slot]
+                ));
+            }
+            for raw in list.iter() {
+                let name = raw.trim();
+                let valid = !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+                if !valid {
+                    return Err(format!(
+                        "statuses.{key}: `{raw}` must be one word of letters, digits, `-` or `_`"
+                    ));
+                }
+                let upper = name.to_ascii_uppercase();
+                if RESERVED_NAMES.contains(&upper.as_str()) {
+                    return Err(format!("statuses.{key}: `{name}` is reserved"));
+                }
+                match owner.iter().find(|(taken, _)| *taken == upper) {
+                    Some((_, other)) if *other != slot => {
+                        return Err(format!(
+                            "`{name}` is listed under both statuses.{} and statuses.{key}",
+                            STATUS_KEYS[*other]
+                        ));
+                    }
+                    Some(_) => {}
+                    None => owner.push((upper.clone(), slot)),
+                }
+                if !names.accepted[slot].contains(&upper) {
+                    names.accepted[slot].push(upper);
+                }
+            }
+            names.primary[slot] = list[0].trim().to_string();
+        }
+        Ok(names)
+    }
+
+    /// The lifecycle status an uppercased name belongs to, if any.
+    pub fn lookup(&self, upper: &str) -> Option<Status> {
+        self.accepted
+            .iter()
+            .position(|names| names.iter().any(|name| name == upper))
+            .map(|slot| Status::lifecycle()[slot].clone())
+    }
+
+    /// The primary name of a lifecycle status; `""` for `Other`/`Unknown`,
+    /// which [`Status::label`] handles itself.
+    pub fn primary(&self, status: &Status) -> &str {
+        status.slot().map_or("", |slot| self.primary[slot].as_str())
+    }
+}
+
+/// The names in effect, set once from `main` after the config loads. Parsing
+/// happens deep in the scanner and in the TUI's rescan, which have no config
+/// to thread through, so it lives here (like `scan::set_exclude`).
+static STATUS_NAMES: OnceLock<StatusNames> = OnceLock::new();
+
+/// Install the configured status names. The first call wins; later calls are
+/// a no-op. Call before scanning.
+pub fn set_status_names(names: StatusNames) {
+    let _ = STATUS_NAMES.set(names);
+}
+
+/// The status names in effect (built-in unless `set_status_names` ran).
+pub fn status_names() -> &'static StatusNames {
+    STATUS_NAMES.get_or_init(StatusNames::default)
 }
 
 /// A plan file on disk, after parsing.
@@ -379,30 +510,16 @@ pub fn parse_header(prefix: &str, stem: &str, mtime: Option<NaiveDate>) -> Parse
 
 /// The value of a `**Status:**` line in the first 15 lines of a body, cut at
 /// the first `|`. Plain `status:` is ignored: it matches code snippets.
-fn scan_body_status(body: &str) -> Option<String> {
-    body.lines().take(15).find_map(|line| {
-        let line = line.trim();
-        let line = line.strip_prefix("> ").unwrap_or(line);
-        let rest = line.strip_prefix("**")?;
-        let label = rest.get(..6)?;
-        if !label.eq_ignore_ascii_case("status") {
-            return None;
-        }
-        let rest = rest.get(6..)?;
-        let value = rest
-            .strip_prefix(":**")
-            .or_else(|| rest.strip_prefix("**:"))?;
-        let value = value.split('|').next().unwrap_or("").trim();
-        (!value.is_empty()).then(|| value.to_string())
-    })
+pub(crate) fn scan_body_status(body: &str) -> Option<String> {
+    body.lines().take(15).find_map(mirror_status_text)
 }
 
 /// The first word of an inferred status line: `Approved in conversation; …`
 /// becomes `Approved`.
-fn first_status_word(raw: &str) -> &str {
+pub(crate) fn first_status_word(raw: &str) -> &str {
     let raw = raw.trim().trim_start_matches('#');
     let end = raw
-        .find(|c: char| c.is_whitespace() || "(,;.—".contains(c))
+        .find(|c: char| c.is_whitespace() || "(,;.\u{2014}".contains(c))
         .unwrap_or(raw.len());
     &raw[..end]
 }
@@ -676,9 +793,27 @@ pub fn read_detail(path: &Path) -> anyhow::Result<Detail> {
 
 // ------------------------------------------------------------- status edits
 
-/// Rewrite only the `status:` and `dateUpdated:` lines inside the frontmatter,
-/// byte-for-byte preserving everything else, then rename a temp file over the
-/// original. The filename is never touched and nothing is staged or committed.
+/// How a status write treats the body `**Status:**` mirror line.
+#[derive(Debug, Clone, Copy)]
+pub enum MirrorEdit<'a> {
+    /// Leave the body alone (an undo whose journal entry predates mirror
+    /// tracking).
+    Keep,
+    /// Rewrite the token, parenthetical and `**Updated:**` from the new status.
+    Rewrite { note: Option<&'a str> },
+    /// Rewrite the token and `**Updated:**`, keeping any parenthetical.
+    RewriteToken,
+    /// Rewrite only the token, keeping any parenthetical and the existing
+    /// `**Updated:**`; used when a format repair has no frontmatter date.
+    RewriteTokenKeepingUpdated,
+    /// Put back the exact line content the journal recorded.
+    Restore(&'a str),
+}
+
+/// Rewrite only the `status:` and `dateUpdated:` lines inside the frontmatter
+/// and keep the body's `**Status:**` mirror line in sync, byte-for-byte
+/// preserving everything else, then rename a temp file over the original. The
+/// filename is never touched and nothing is staged or committed.
 ///
 /// Refuses plans with no frontmatter rather than inventing one.
 pub fn set_status_in_file(path: &Path, status: &Status, today: NaiveDate) -> anyhow::Result<()> {
@@ -687,16 +822,102 @@ pub fn set_status_in_file(path: &Path, status: &Status, today: NaiveDate) -> any
 
 /// [`set_status_in_file`] with the date supplied, so an undo can restore the
 /// `dateUpdated` that was there before a write. Returns whether the file
-/// actually changed — an undo that restores an already-restored file is a
+/// actually changed; an undo that restores an already-restored file is a
 /// no-op and should not be reported as work.
 pub fn set_status_and_date_in_file(
     path: &Path,
     status: &Status,
     date: NaiveDate,
 ) -> anyhow::Result<bool> {
+    edit_status_in_file(path, status, date, MirrorEdit::Rewrite { note: None })
+}
+
+/// [`set_status_and_date_in_file`] with a parenthetical for the mirror line.
+pub fn set_status_with_note_in_file(
+    path: &Path,
+    status: &Status,
+    date: NaiveDate,
+    note: Option<&str>,
+) -> anyhow::Result<bool> {
+    edit_status_in_file(path, status, date, MirrorEdit::Rewrite { note })
+}
+
+/// Rewrite just the mirror line's token, keeping its parenthetical. When the
+/// plan has a frontmatter `dateUpdated`, that date also replaces the mirror's
+/// `**Updated:**`; a format repair must never bump either date. Used by
+/// `--lint --fix` for `mirror-mismatch`.
+pub fn fix_mirror_in_file(
+    path: &Path,
+    status: &Status,
+    date: Option<NaiveDate>,
+) -> anyhow::Result<bool> {
+    match date {
+        Some(date) => edit_status_in_file(path, status, date, MirrorEdit::RewriteToken),
+        None => edit_status_in_file(
+            path,
+            status,
+            Local::now().date_naive(),
+            MirrorEdit::RewriteTokenKeepingUpdated,
+        ),
+    }
+}
+
+/// Restore a previous status, date and (when the journal recorded one) the
+/// exact mirror line. `None` leaves the mirror untouched.
+pub fn restore_status_and_date_in_file(
+    path: &Path,
+    status: &Status,
+    date: NaiveDate,
+    mirror: Option<&str>,
+) -> anyhow::Result<bool> {
+    let edit = match mirror {
+        Some(line) => MirrorEdit::Restore(line),
+        None => MirrorEdit::Keep,
+    };
+    edit_status_in_file(path, status, date, edit)
+}
+
+/// Write a raw `status:` value back, e.g. the `#UAT` a lint fix stripped.
+/// Leaves `dateUpdated` alone.
+pub fn set_status_raw_in_file(path: &Path, raw: &str) -> anyhow::Result<bool> {
     let content =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let Some(rewritten) = rewrite_status(&content, status, date) else {
+    let mut lines: Vec<String> = content.split_inclusive('\n').map(str::to_string).collect();
+    if lines.first().map(|line| line.trim_end()) != Some("---") {
+        anyhow::bail!(
+            "{} has no frontmatter; refusing to invent one",
+            path.display()
+        );
+    }
+    let Some(close) = closing_fence(&lines) else {
+        anyhow::bail!("{} has no closing frontmatter fence", path.display());
+    };
+    let mut changed = false;
+    for line in lines.iter_mut().take(close).skip(1) {
+        if line.trim_start().starts_with("status:") {
+            let indent = indent_of(line).to_string();
+            let ending = line_ending(line).to_string();
+            *line = format!("{indent}status: {raw}{ending}");
+            changed = true;
+            break;
+        }
+    }
+    if !changed {
+        return Ok(false);
+    }
+    write_atomic(path, &lines.concat())?;
+    Ok(true)
+}
+
+fn edit_status_in_file(
+    path: &Path,
+    status: &Status,
+    date: NaiveDate,
+    mirror: MirrorEdit,
+) -> anyhow::Result<bool> {
+    let content =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let Some(rewritten) = rewrite_status_with(&content, status, date, mirror) else {
         anyhow::bail!(
             "{} has no frontmatter; refusing to invent one",
             path.display()
@@ -705,22 +926,36 @@ pub fn set_status_and_date_in_file(
     if rewritten == content {
         return Ok(false);
     }
+    write_atomic(path, &rewritten)?;
+    Ok(true)
+}
 
+fn write_atomic(path: &Path, content: &str) -> anyhow::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let tmp = dir.join(format!(
         ".{}.plans-tmp",
         path.file_name().unwrap_or_default().to_string_lossy()
     ));
-    std::fs::write(&tmp, &rewritten).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::write(&tmp, content).with_context(|| format!("writing {}", tmp.display()))?;
     if let Err(err) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(anyhow::Error::from(err).context(format!("replacing {}", path.display())));
     }
-    Ok(true)
+    Ok(())
 }
 
 /// The pure half of [`set_status_in_file`]. `None` means "no frontmatter".
+#[cfg(test)]
 fn rewrite_status(content: &str, status: &Status, today: NaiveDate) -> Option<String> {
+    rewrite_status_with(content, status, today, MirrorEdit::Rewrite { note: None })
+}
+
+fn rewrite_status_with(
+    content: &str,
+    status: &Status,
+    today: NaiveDate,
+    mirror: MirrorEdit,
+) -> Option<String> {
     let mut lines: Vec<String> = content.split_inclusive('\n').map(str::to_string).collect();
     if lines.first().map(|line| line.trim_end()) != Some("---") {
         return None;
@@ -765,7 +1000,166 @@ fn rewrite_status(content: &str, status: &Status, today: NaiveDate) -> Option<St
         &today.format("%Y-%m-%d").to_string(),
     );
 
+    let mirror_at = find_mirror_line(&lines, close + 1);
+    match (mirror, mirror_at) {
+        (MirrorEdit::Keep, _) | (_, None) => {}
+        (MirrorEdit::Rewrite { note }, Some(i)) => {
+            let date = today.format("%Y-%m-%d").to_string();
+            lines[i] = rewrite_mirror_line(&lines[i], status.label(), Some(&date), note, false);
+        }
+        (MirrorEdit::RewriteToken, Some(i)) => {
+            let date = today.format("%Y-%m-%d").to_string();
+            lines[i] = rewrite_mirror_line(&lines[i], status.label(), Some(&date), None, true);
+        }
+        (MirrorEdit::RewriteTokenKeepingUpdated, Some(i)) => {
+            lines[i] = rewrite_mirror_line(&lines[i], status.label(), None, None, true);
+        }
+        (MirrorEdit::Restore(text), Some(i)) => {
+            let ending = line_ending(&lines[i]).to_string();
+            lines[i] = format!("{text}{ending}");
+        }
+    }
+
     Some(lines.concat())
+}
+
+/// Put a recorded mirror line back, leaving the frontmatter alone. `None` when
+/// the file has no frontmatter or no mirror line to replace.
+pub fn restore_mirror(content: &str, line: &str) -> Option<String> {
+    let mut lines: Vec<String> = content.split_inclusive('\n').map(str::to_string).collect();
+    if lines.first().map(|line| line.trim_end()) != Some("---") {
+        return None;
+    }
+    let close = closing_fence(&lines)?;
+    let at = find_mirror_line(&lines, close + 1)?;
+    let ending = line_ending(&lines[at]).to_string();
+    lines[at] = format!("{line}{ending}");
+    Some(lines.concat())
+}
+
+/// The index of the `**Status:**` mirror line in the first 15 lines after the
+/// frontmatter, if there is one.
+fn find_mirror_line(lines: &[String], start: usize) -> Option<usize> {
+    let end = (start + 15).min(lines.len());
+    (start..end).find(|&i| mirror_marker(&lines[i]).is_some())
+}
+
+/// Byte offset and length of a `**Status:**`/`**Status**:` marker on a line,
+/// ignoring the line ending. The text before it must be blank or a `>` quote.
+fn mirror_marker(line: &str) -> Option<(usize, usize)> {
+    let body = line.trim_end_matches(['\r', '\n']);
+    for marker in ["**Status:**", "**Status**"] {
+        let Some(idx) = body.find(marker) else {
+            continue;
+        };
+        let prefix = body[..idx].trim();
+        if !(prefix.is_empty() || prefix == ">") {
+            continue;
+        }
+        let len = if marker == "**Status**" {
+            // Accept the `**Status**:` variant too; the colon sits after it.
+            match body[idx + marker.len()..].strip_prefix(':') {
+                Some(_) => marker.len() + 1,
+                None => continue,
+            }
+        } else {
+            marker.len()
+        };
+        return Some((idx, len));
+    }
+    None
+}
+
+/// The raw status text of a mirror line, cut at the first `|` (quotes intact).
+pub(crate) fn mirror_status_text(line: &str) -> Option<String> {
+    let (idx, len) = mirror_marker(line)?;
+    let value = line[idx + len..].split('|').next().unwrap_or("").trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+/// The mirror line's content without its line ending, for the undo journal.
+pub fn read_mirror_line(path: &Path) -> anyhow::Result<Option<String>> {
+    let content =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let (_, body) = split_frontmatter(&content);
+    Ok(body
+        .lines()
+        .take(15)
+        .find_map(|line| mirror_status_text(line).map(|_| line.trim_end_matches('\r').to_string())))
+}
+
+/// Rewrite the status token, its parenthetical and the `**Updated:**` segment
+/// of a mirror line. Everything else, including `**Owner:**`, survives.
+fn rewrite_mirror_line(
+    line: &str,
+    label: &str,
+    date: Option<&str>,
+    note: Option<&str>,
+    keep_note: bool,
+) -> String {
+    let ending = line_ending(line);
+    let body = &line[..line.len() - ending.len()];
+    let Some((idx, len)) = mirror_marker(body) else {
+        return line.to_string();
+    };
+    let head = &body[..idx + len];
+    let mut segments: Vec<String> = body[idx + len..].split('|').map(str::to_string).collect();
+
+    let first = &segments[0];
+    let trimmed = first.trim_start();
+    let lead = &first[..first.len() - trimmed.len()];
+    let without_hash = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    let token_len = without_hash
+        .find(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+        .unwrap_or(without_hash.len());
+    let word = &without_hash[..token_len];
+    if !matches!(
+        Status::parse(word),
+        Status::Todo | Status::Wip | Status::Uat | Status::Done | Status::Dropped | Status::Unknown
+    ) {
+        return line.to_string();
+    }
+
+    let after_token = &without_hash[token_len..];
+    let trimmed_after = after_token.trim_start();
+    let (tail, paren) = if trimmed_after.starts_with('(') {
+        match trimmed_after.find(')') {
+            Some(close) => (&trimmed_after[close + 1..], Some(&trimmed_after[..=close])),
+            None => (after_token, None),
+        }
+    } else {
+        (after_token, None)
+    };
+
+    let mut rebuilt = format!("{lead}{label}");
+    if let Some(note) = note {
+        rebuilt.push_str(&format!(" ({note})"));
+    } else if keep_note && let Some(paren) = paren {
+        rebuilt.push(' ');
+        rebuilt.push_str(paren);
+    }
+    rebuilt.push_str(tail);
+    segments[0] = rebuilt;
+
+    let mut has_updated = false;
+    if let Some(date) = date {
+        for segment in segments.iter_mut().skip(1) {
+            if let Some(at) = segment.find("**Updated:**") {
+                let prefix = &segment[..at];
+                *segment = format!("{prefix}**Updated:** {date}");
+                has_updated = true;
+            }
+        }
+    }
+
+    let mut out = format!("{head}{}", segments.join("|"));
+    if let Some(date) = date
+        && !has_updated
+    {
+        out.push_str(&format!(" | **Updated:** {date}"));
+    }
+    out.push_str(ending);
+    out
 }
 
 fn closing_fence(lines: &[String]) -> Option<usize> {
@@ -826,12 +1220,12 @@ mod tests {
              status: #UAT\n\
              ---\n\
              \n\
-             # Gotchi Box — face-always HUD\n";
+             # Gotchi Box - face-always HUD\n";
         let h = parse_header(content, "2026-09-13-widgetbox-hud-menu", None);
         assert_eq!(h.status, Status::Uat);
         assert_eq!(h.status_raw.as_deref(), Some("#UAT"));
         assert!(h.has_frontmatter);
-        assert_eq!(h.title, "Gotchi Box — face-always HUD");
+        assert_eq!(h.title, "Gotchi Box - face-always HUD");
         assert_eq!(h.tags, vec!["plan", "tui"]);
         assert_eq!(h.owner.as_deref(), Some("unassigned"));
         assert_eq!(h.date_created, date(2026, 9, 13));
@@ -999,11 +1393,11 @@ mod tests {
     #[test]
     fn status_edit_rewrites_only_the_two_lines() {
         let today = date(2026, 9, 14).unwrap();
-        let content = "---\ndateCreated: 2026-01-01\ndateUpdated: 2026-01-02\ntags: [plan, a]\nowner: unassigned\nstatus: #WIP\n---\n\n# Title\n\nbody — untouched\n";
+        let content = "---\ndateCreated: 2026-01-01\ndateUpdated: 2026-01-02\ntags: [plan, a]\nowner: unassigned\nstatus: #WIP\n---\n\n# Title\n\nbody \u{2014} untouched\n";
         let out = rewrite_status(content, &Status::Uat, today).unwrap();
         assert_eq!(
             out,
-            "---\ndateCreated: 2026-01-01\ndateUpdated: 2026-09-14\ntags: [plan, a]\nowner: unassigned\nstatus: UAT\n---\n\n# Title\n\nbody — untouched\n"
+            "---\ndateCreated: 2026-01-01\ndateUpdated: 2026-09-14\ntags: [plan, a]\nowner: unassigned\nstatus: UAT\n---\n\n# Title\n\nbody \u{2014} untouched\n"
         );
     }
 
@@ -1029,6 +1423,76 @@ mod tests {
         assert_eq!(
             out,
             "---\r\nstatus: WIP\r\ndateUpdated: 2026-09-14\r\n---\r\nbody\r\n"
+        );
+    }
+
+    #[test]
+    fn status_edit_syncs_a_plain_mirror_line() {
+        let today = date(2026, 9, 14).unwrap();
+        let content = "---\nstatus: WIP\ndateUpdated: 2026-01-01\n---\n\n# T\n\n**Status:** WIP | **Owner:** unassigned | **Updated:** 2026-01-01\n";
+        let out = rewrite_status(content, &Status::Uat, today).unwrap();
+        assert!(out.contains("**Status:** UAT | **Owner:** unassigned | **Updated:** 2026-09-14"));
+    }
+
+    #[test]
+    fn status_edit_replaces_the_parenthetical_with_a_note() {
+        let today = date(2026, 9, 14).unwrap();
+        let content = "---\nstatus: WIP\ndateUpdated: 2026-01-01\n---\n\n# T\n\n**Status:** #WIP (step 3/6) | **Owner:** x | **Updated:** 2026-01-01\n";
+        let out = rewrite_status_with(
+            content,
+            &Status::Uat,
+            today,
+            MirrorEdit::Rewrite {
+                note: Some("awaiting reload"),
+            },
+        )
+        .unwrap();
+        assert!(out.contains(
+            "**Status:** UAT (awaiting reload) | **Owner:** x | **Updated:** 2026-09-14"
+        ));
+    }
+
+    #[test]
+    fn status_edit_drops_the_parenthetical_without_a_note() {
+        let today = date(2026, 9, 14).unwrap();
+        let content = "---\nstatus: WIP\ndateUpdated: 2026-01-01\n---\n\n# T\n\n**Status:** WIP (step 3/6) | **Updated:** 2026-01-01\n";
+        let out = rewrite_status(content, &Status::Uat, today).unwrap();
+        assert!(out.contains("**Status:** UAT | **Updated:** 2026-09-14"));
+    }
+
+    #[test]
+    fn status_edit_appends_a_missing_updated_segment() {
+        let today = date(2026, 9, 14).unwrap();
+        let content = "---\nstatus: DONE\ndateUpdated: 2026-01-01\n---\n\n# T\n\n**Status:** DONE | **Owner:** x\n";
+        let out = rewrite_status(content, &Status::Uat, today).unwrap();
+        assert!(out.contains("**Status:** UAT | **Owner:** x | **Updated:** 2026-09-14"));
+    }
+
+    #[test]
+    fn status_edit_keeps_a_blockquote_marker() {
+        let today = date(2026, 9, 14).unwrap();
+        let content = "---\nstatus: WIP\ndateUpdated: 2026-01-01\n---\n\n# T\n\n> **Status:** WIP | **Updated:** 2026-01-01\n";
+        let out = rewrite_status(content, &Status::Done, today).unwrap();
+        assert!(out.contains("> **Status:** DONE | **Updated:** 2026-09-14"));
+    }
+
+    #[test]
+    fn status_edit_preserves_crlf_in_the_mirror() {
+        let today = date(2026, 9, 14).unwrap();
+        let content = "---\r\nstatus: WIP\r\ndateUpdated: 2026-01-01\r\n---\r\n\r\n# T\r\n\r\n**Status:** WIP | **Owner:** x | **Updated:** 2026-01-01\r\n";
+        let out = rewrite_status(content, &Status::Uat, today).unwrap();
+        assert!(out.contains("**Status:** UAT | **Owner:** x | **Updated:** 2026-09-14\r\n"));
+        assert!(!out.contains("UAT | **Owner:** x | **Updated:** 2026-09-14\n"));
+    }
+
+    #[test]
+    fn status_edit_leaves_a_body_without_a_mirror_alone() {
+        let today = date(2026, 9, 14).unwrap();
+        let content = "---\nstatus: WIP\ndateUpdated: 2026-01-01\n---\n\n# T\n\nno mirror here\n";
+        let out = rewrite_status(content, &Status::Uat, today).unwrap();
+        assert_eq!(
+            out,
+            "---\nstatus: UAT\ndateUpdated: 2026-09-14\n---\n\n# T\n\nno mirror here\n"
         );
     }
 
@@ -1077,5 +1541,57 @@ mod tests {
             "---\nstatus: WIP\ndateUpdated: 2026-03-03\n---\n\n# X\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn names(slots: [Option<&[&str]>; 5]) -> Result<StatusNames, String> {
+        let owned: Vec<Option<Vec<String>>> = slots
+            .iter()
+            .map(|slot| slot.map(|list| list.iter().map(|s| s.to_string()).collect()))
+            .collect();
+        let refs: Vec<Option<&[String]>> = owned.iter().map(|slot| slot.as_deref()).collect();
+        StatusNames::new(refs.try_into().expect("five slots"))
+    }
+
+    #[test]
+    fn default_status_names_are_the_builtins() {
+        let n = StatusNames::default();
+        assert_eq!(n.lookup("UAT"), Some(Status::Uat));
+        assert_eq!(n.lookup("REVIEW"), None);
+        assert_eq!(n.primary(&Status::Dropped), "DROPPED");
+    }
+
+    #[test]
+    fn renamed_status_keeps_builtin_and_aliases() {
+        let n = names([None, None, Some(&["Review", "qa"]), None, None]).expect("valid");
+        assert_eq!(n.primary(&Status::Uat), "Review", "case kept for display");
+        assert_eq!(n.lookup("REVIEW"), Some(Status::Uat));
+        assert_eq!(n.lookup("QA"), Some(Status::Uat));
+        assert_eq!(n.lookup("UAT"), Some(Status::Uat), "built-in still read");
+        assert_eq!(
+            n.primary(&Status::Wip),
+            "WIP",
+            "untouched slots stay built-in"
+        );
+    }
+
+    #[test]
+    fn bad_status_names_are_rejected() {
+        let cases: [([Option<&[&str]>; 5], &str); 5] = [
+            ([None, Some(&[]), None, None, None], "empty"),
+            ([None, Some(&["in progress"]), None, None, None], "one word"),
+            ([None, Some(&["unknown"]), None, None, None], "reserved"),
+            (
+                [None, Some(&["DONE"]), None, None, None],
+                "statuses.done and statuses.wip",
+            ),
+            (
+                [Some(&["NEXT"]), Some(&["next"]), None, None, None],
+                "statuses.todo and statuses.wip",
+            ),
+        ];
+        for (slots, needle) in cases {
+            let err = names(slots).expect_err(needle);
+            assert!(err.contains(needle), "{err} should mention {needle}");
+        }
     }
 }

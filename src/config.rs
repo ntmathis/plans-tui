@@ -2,7 +2,7 @@
 //!
 //! Precedence is always **CLI flag > config file > built-in default**, so
 //! anything set here can be overridden for one invocation. A broken config in
-//! the default location warns to stderr and falls back to defaults — a typo
+//! the default location warns to stderr and falls back to defaults; a typo
 //! should not make the dashboard unusable. An explicitly passed `--config` is
 //! fatal instead, because that file was asked for by name.
 
@@ -12,7 +12,7 @@ use anyhow::Context;
 use serde::Deserialize;
 
 use crate::app::{DateFormat, GroupBy, RepoColumn, Sort};
-use crate::plan::Status;
+use crate::plan::{Status, StatusNames};
 
 /// Where the config lives, relative to `$HOME`. `~/.config` is often kept in
 /// a versioned dotfiles repo, so this file travels with the rest of a setup.
@@ -58,8 +58,28 @@ pub struct Config {
     /// relative to the scan root. Not a glob: each entry is a plain "path
     /// contains this string" test, so `"docs/adr"` drops every path containing
     /// it and `"node_modules"` drops every dependency tree. Glob-shaped
-    /// entries like `"**/node_modules/**"` match nothing — write the substring.
+    /// entries like `"**/node_modules/**"` match nothing; write the substring.
     pub exclude: Option<Vec<String>>,
+    /// `[statuses]`: rename the lifecycle statuses or accept extra spellings.
+    pub statuses: Option<StatusesConfig>,
+}
+
+/// The `[statuses]` table. Each key is a lifecycle status; its list's first
+/// name is displayed and written, and every name in it (plus the built-in
+/// one) is read as that status:
+///
+/// ```toml
+/// [statuses]
+/// uat = ["REVIEW", "QA"]
+/// ```
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StatusesConfig {
+    pub todo: Option<Vec<String>>,
+    pub wip: Option<Vec<String>>,
+    pub uat: Option<Vec<String>>,
+    pub done: Option<Vec<String>>,
+    pub dropped: Option<Vec<String>>,
 }
 
 /// A loaded config plus anything worth telling the user about it.
@@ -93,6 +113,29 @@ impl Config {
             )
         });
         (Some(statuses), warning)
+    }
+
+    /// The status names to install. A bad `[statuses]` table is ignored
+    /// whole, with a warning: half a rename would make `--set-status` write a
+    /// mix of vocabularies.
+    pub fn status_names(&self) -> (StatusNames, Option<String>) {
+        let Some(table) = &self.statuses else {
+            return (StatusNames::default(), None);
+        };
+        let slots = [
+            table.todo.as_deref(),
+            table.wip.as_deref(),
+            table.uat.as_deref(),
+            table.done.as_deref(),
+            table.dropped.as_deref(),
+        ];
+        match StatusNames::new(slots) {
+            Ok(names) => (names, None),
+            Err(err) => (
+                StatusNames::default(),
+                Some(format!("config: ignoring [statuses]: {err}")),
+            ),
+        }
     }
 
     /// Scan roots with `~` expanded. Empty means "not configured".
@@ -230,5 +273,29 @@ mod tests {
         let (statuses, warning) = config.statuses();
         assert_eq!(statuses.unwrap().len(), 1);
         assert!(warning.unwrap().contains("nonsense"));
+    }
+
+    #[test]
+    fn statuses_table_builds_names() {
+        let config: Config =
+            toml::from_str("[statuses]\nuat = [\"REVIEW\", \"QA\"]\n").expect("valid");
+        let (names, warning) = config.status_names();
+        assert!(warning.is_none());
+        assert_eq!(names.lookup("QA"), Some(Status::Uat));
+        assert_eq!(names.primary(&Status::Uat), "REVIEW");
+    }
+
+    #[test]
+    fn bad_statuses_table_falls_back_whole() {
+        let config: Config =
+            toml::from_str("[statuses]\nuat = [\"REVIEW\"]\nwip = [\"DONE\"]\n").expect("parses");
+        let (names, warning) = config.status_names();
+        assert!(warning.unwrap().contains("ignoring [statuses]"));
+        assert_eq!(names, StatusNames::default(), "no half-applied rename");
+    }
+
+    #[test]
+    fn unknown_statuses_key_is_a_typo_error() {
+        assert!(toml::from_str::<Config>("[statuses]\nreview = [\"R\"]\n").is_err());
     }
 }

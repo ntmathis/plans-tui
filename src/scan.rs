@@ -13,7 +13,7 @@ use std::sync::{Mutex, OnceLock};
 use ignore::{DirEntry, WalkBuilder, WalkState};
 use rayon::prelude::*;
 
-use crate::plan::{MAX_PLAN_BYTES, Plan};
+use crate::plan::{MAX_PLAN_BYTES, Plan, Status};
 use crate::repo;
 
 /// Depth is counted from the scan root, so this has to clear the deepest real
@@ -275,7 +275,7 @@ const VENDORED_PAIR: (&str, &str) = ("free-claude-code", "agent_workspace");
 /// Group byte-identical plans and point every copy at its canonical twin.
 ///
 /// The canonical copy is the one that is not vendored, then the one with the
-/// shortest repo root, then repo name, then path — deterministic without any
+/// shortest repo root, then repo name, then path: deterministic without any
 /// fixtures. Files with no twin keep `duplicate_of: None`.
 pub fn mark_duplicates(plans: &mut [Plan]) {
     let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
@@ -536,10 +536,7 @@ fn status_line_matches(line: &str) -> bool {
     };
     let value = rest.trim().trim_matches(['"', '\'']);
     let value = value.trim_start_matches('#').trim();
-    matches!(
-        value.to_ascii_uppercase().as_str(),
-        "TODO" | "WIP" | "UAT" | "DONE" | "DROPPED"
-    )
+    Status::parse(value).is_lifecycle()
 }
 
 fn tags_line_mentions_plan(line: &str) -> bool {
