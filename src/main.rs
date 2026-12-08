@@ -101,8 +101,8 @@ JSON FIELDS:
 
 MODES (pick at most one): --list, --json, --ndjson, --paths, --count,
 --handoff, --copy, --dupes, --history, --undo, --scan-report.  With none of
-them you get the TUI, or --list when stdout is not a terminal (piped, captured,
-run by an agent).
+them you get the TUI, or --list when stdout is not a terminal (piped or
+captured).
 
 STATUS DEFAULTS: machine modes dump everything unless you pass --status or the
 config sets one; --list shows live work (TODO/WIP/UAT); the TUI shows live work
@@ -172,7 +172,7 @@ struct Cli {
     dupes: bool,
 
     /// Print one plan's handoff prompt (slug or path). Never touches the
-    /// clipboard, so it is safe to run from an agent.
+    /// clipboard, so it is safe to run from scripts.
     #[arg(long, value_name = "SLUG|PATH")]
     handoff: Option<String>,
 

@@ -48,5 +48,5 @@ git = false
 mouse = true
 
 # Not set on purpose: `status` would narrow EVERY mode, including
-# `plans --json`, which is meant to be a full dump for scripts and agents.
+# `plans --json`, which is meant to be a full dump for scripts.
 # Pass --status on the command line instead.

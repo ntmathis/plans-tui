@@ -5,8 +5,7 @@
 [![ci](https://github.com/ntmathis/plans-tui/actions/workflows/ci.yml/badge.svg)](https://github.com/ntmathis/plans-tui/actions/workflows/ci.yml)
 
 A terminal dashboard for markdown plan files across all your repos, grouped by
-their frontmatter status, built for agent workflows where one model plans and
-another executes.
+their frontmatter status.
 
 ![plans-tui demo](https://github.com/ntmathis/plans-tui/releases/download/demo-assets/demo.gif)
 
@@ -44,11 +43,19 @@ Read this plan, then follow it step by step. Commit after each step.
 ```
 ````
 
-Status is one of `TODO`, `WIP`, `UAT`, `DONE`, `DROPPED`. The
-`## Handoff Prompt` section is optional: `Y` synthesizes one from the plan's
-location when it is missing. The full convention (including what each status
-means and how plans move between them) is in
-[AGENTS.md](https://github.com/ntmathis/dotfiles/blob/main/AGENTS.md).
+Status is one of:
+
+| Status | Meaning |
+|--------|---------|
+| `TODO` | not started |
+| `WIP` | in progress |
+| `UAT` | code done; waiting on a human check |
+| `DONE` | verified or accepted |
+| `DROPPED` | abandoned, kept for the record |
+
+`TODO`/`WIP`/`UAT` are live work and shown by default; `DONE`/`DROPPED` are
+the archive. The `## Handoff Prompt` section is optional: `Y` synthesizes one
+from the plan's location when it is missing.
 
 The detail pane shows the full plan, scrollable to the last line. A plan with
 no frontmatter `status:` gets one inferred: first from a `**Status:**` line in
@@ -62,8 +69,8 @@ detail pane and `"status_inferred": true` in JSON.
 plans                       the TUI, scanning every plans/ dir under ~/src
 plans --here                the current repo only
 plans --list                grouped plain text instead of the TUI
-plans | cat                 stdout not a terminal (pipe, agent): same as --list
-plans --json                every matching plan, for scripts and agents
+plans | cat                 stdout not a terminal (pipe, script): same as --list
+plans --json                every matching plan, for scripts
 plans --handoff <slug>      print one handoff prompt, never touching the clipboard
 plans --copy <slug>         the same, and copy it
 plans --set-status <slug> <status> [--status-note "step 2/3"]
