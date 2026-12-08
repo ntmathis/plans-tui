@@ -378,3 +378,62 @@ fn bad_statuses_table_warns_and_keeps_builtins() {
     let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).expect("json");
     assert_eq!(row(&rows, "alpha")["status"], "WIP");
 }
+
+#[test]
+fn set_status_takes_several_dateless_slugs_in_one_batch() {
+    let tmp = fixture();
+    plans(tmp.path())
+        .args(["--set-status", "alpha", "beta.md", "uat"])
+        .assert()
+        .success();
+    for name in ["2026-11-01-alpha.md", "2026-11-02-beta.md"] {
+        let text = std::fs::read_to_string(plan_file(tmp.path(), name)).expect("read");
+        assert!(text.contains("status: UAT"), "{name}: {text}");
+    }
+    // One batch: a single --undo restores both.
+    plans(tmp.path()).arg("--undo").assert().success();
+    let alpha =
+        std::fs::read_to_string(plan_file(tmp.path(), "2026-11-01-alpha.md")).expect("read");
+    let beta = std::fs::read_to_string(plan_file(tmp.path(), "2026-11-02-beta.md")).expect("read");
+    assert_eq!(alpha, ALPHA);
+    assert_eq!(beta, BETA);
+}
+
+#[test]
+fn set_status_writes_nothing_when_any_plan_is_unknown() {
+    let tmp = fixture();
+    let output = plans(tmp.path())
+        .args(["--set-status", "alpha", "no-such-plan", "done"])
+        .output()
+        .expect("run");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no plan matches `no-such-plan`"),
+        "{stderr}"
+    );
+    let alpha =
+        std::fs::read_to_string(plan_file(tmp.path(), "2026-11-01-alpha.md")).expect("read");
+    assert_eq!(alpha, ALPHA, "alpha must be untouched");
+}
+
+#[test]
+fn list_subcommand_spelling_means_dash_dash_list() {
+    let tmp = fixture();
+    let mut cmd = Command::cargo_bin("plans").expect("binary");
+    let output = cmd
+        .env("HOME", tmp.path())
+        .env("PLANS_JOURNAL", tmp.path().join("journal.jsonl"))
+        .env_remove("PLANS_CONFIG")
+        .current_dir(tmp.path())
+        .args(["list", "--status", "all"])
+        .arg(tmp.path().join("src"))
+        .output()
+        .expect("run");
+    assert!(output.status.success(), "stderr: {:?}", output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("alpha") && stdout.contains("beta"),
+        "{stdout}"
+    );
+}
