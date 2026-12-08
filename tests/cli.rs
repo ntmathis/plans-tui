@@ -208,12 +208,21 @@ fn sweep_fixture() -> TempDir {
     std::fs::create_dir_all(repo.join(".git")).expect("git dir");
     let plans = repo.join("docs/plans");
     std::fs::create_dir_all(&plans).expect("plans dir");
-    std::fs::write(plans.join("2026-01-01-old-uat.md"), aged_plan("Old Uat", "UAT", 30))
-        .expect("old uat");
-    std::fs::write(plans.join("2026-01-02-new-uat.md"), aged_plan("New Uat", "UAT", 2))
-        .expect("new uat");
-    std::fs::write(plans.join("2026-01-03-old-wip.md"), aged_plan("Old Wip", "WIP", 30))
-        .expect("old wip");
+    std::fs::write(
+        plans.join("2026-01-01-old-uat.md"),
+        aged_plan("Old Uat", "UAT", 30),
+    )
+    .expect("old uat");
+    std::fs::write(
+        plans.join("2026-01-02-new-uat.md"),
+        aged_plan("New Uat", "UAT", 2),
+    )
+    .expect("new uat");
+    std::fs::write(
+        plans.join("2026-01-03-old-wip.md"),
+        aged_plan("Old Wip", "WIP", 30),
+    )
+    .expect("old wip");
     tmp
 }
 
@@ -223,7 +232,10 @@ const OLD_UAT: &str = "2026-01-01-old-uat.md";
 fn sweep_dry_run_lists_old_uat_only_and_writes_nothing() {
     let tmp = sweep_fixture();
     let before = std::fs::read_to_string(plan_file(tmp.path(), OLD_UAT)).expect("read");
-    let output = plans(tmp.path()).arg("--sweep").output().expect("run sweep");
+    let output = plans(tmp.path())
+        .arg("--sweep")
+        .output()
+        .expect("run sweep");
     assert!(output.status.success(), "stderr: {:?}", output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("would close"), "{stdout}");
@@ -239,8 +251,8 @@ fn sweep_dry_run_lists_old_uat_only_and_writes_nothing() {
 fn sweep_apply_closes_old_uat_and_undo_restores_it() {
     let tmp = sweep_fixture();
     let before = std::fs::read_to_string(plan_file(tmp.path(), OLD_UAT)).expect("read");
-    let wip_before = std::fs::read_to_string(plan_file(tmp.path(), "2026-01-03-old-wip.md"))
-        .expect("read wip");
+    let wip_before =
+        std::fs::read_to_string(plan_file(tmp.path(), "2026-01-03-old-wip.md")).expect("read wip");
 
     plans(tmp.path())
         .arg("--sweep")
@@ -255,7 +267,8 @@ fn sweep_apply_closes_old_uat_and_undo_restores_it() {
         text.contains(&format!("**Status:** DONE (UAT by silence, {today})")),
         "{text}"
     );
-    let fresh = std::fs::read_to_string(plan_file(tmp.path(), "2026-01-02-new-uat.md")).expect("read");
+    let fresh =
+        std::fs::read_to_string(plan_file(tmp.path(), "2026-01-02-new-uat.md")).expect("read");
     assert!(fresh.contains("status: UAT"), "{fresh}");
     let wip_after =
         std::fs::read_to_string(plan_file(tmp.path(), "2026-01-03-old-wip.md")).expect("read");

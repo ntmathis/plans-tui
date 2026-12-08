@@ -1210,7 +1210,10 @@ fn sweep_command(all: &[Plan], cli: &Cli, config: &Config) -> Result<()> {
                 plan.age_days(today).unwrap_or_default()
             ));
         }
-        out.push_str(&format!("{} plans; re-run with --apply\n", candidates.len()));
+        out.push_str(&format!(
+            "{} plans; re-run with --apply\n",
+            candidates.len()
+        ));
         if skipped > 0 {
             out.push_str(&format!(
                 "{skipped} skipped (no frontmatter, worktree copy or duplicate)\n"
