@@ -183,11 +183,13 @@ struct Cli {
     #[arg(long, value_name = "SLUG|PATH")]
     copy: Option<String>,
 
-    /// Set one plan's status in place. Rewrites its `status:` and
-    /// `dateUpdated:` lines and keeps the body `**Status:**` mirror line in
-    /// sync; refuses a plan with no frontmatter. Statuses:
-    /// todo, wip, uat, done, dropped.
-    #[arg(long, num_args = 2, value_names = ["SLUG|PATH", "STATUS"])]
+    /// Set plans' status in place: `--set-status a b done` sets both, in one
+    /// batch that one --undo reverts. The status is always last. Rewrites each
+    /// plan's `status:` and `dateUpdated:` lines and keeps the body
+    /// `**Status:**` mirror line in sync; refuses a plan with no frontmatter.
+    /// Nothing is written unless every plan resolves. Statuses: todo, wip,
+    /// uat, done, dropped (or their [statuses] names).
+    #[arg(long, num_args = 2.., value_names = ["PLAN", "STATUS"])]
     set_status: Option<Vec<String>>,
 
     /// Parenthetical for the mirror line written by --set-status, e.g.
@@ -436,7 +438,8 @@ impl From<RepoColumnArg> for RepoColumn {
 }
 
 fn main() -> Result<()> {
-    let mut cli = Cli::parse();
+    let mut cli = Cli::parse_from(rewrite_list_alias(std::env::args_os().collect()));
+    move_trailing_path(&mut cli);
     // No mode and nowhere to draw (piped, captured, run by an agent): behave
     // like `--list` instead of starting a TUI nobody can see.
     if !cli.has_mode() && !std::io::stdout().is_terminal() {
@@ -492,7 +495,7 @@ fn main() -> Result<()> {
     // Also selector-based, and it writes: it must see the whole corpus rather
     // than the current filter, and it must run before any mode output.
     if let Some(values) = cli.set_status.as_deref() {
-        return set_status_command(&all, values, cli.status_note.as_deref());
+        return set_status_command(&all, values, cli.status_note.as_deref(), cwd().as_deref());
     }
     // Also writes, and also runs before the display filters: it picks its own
     // candidates (UAT only) and honors --repo/--since but not --status.
@@ -1091,7 +1094,7 @@ fn hidden_footer(all: &[Plan], filters: &Filters) -> Option<String> {
 /// The prompt `--handoff` and `--copy` share: the plan's own block, or a
 /// synthesized one when it never wrote any.
 fn prompt_for(all: &[Plan], selector: &str) -> Result<(String, bool)> {
-    let plan = find_plan(all, selector)?;
+    let plan = find_plan(all, selector, cwd().as_deref())?;
     match plan.handoff_prompt() {
         Some(prompt) => Ok((prompt, false)),
         None => Ok((plan.synthesized_handoff(), true)),
@@ -1139,37 +1142,85 @@ fn settable_status(name: &str) -> Result<Status> {
     }
 }
 
-/// `--set-status <SLUG|PATH> <STATUS>`: the one command that writes. The splice
-/// itself is `plan::set_status_in_file`, the same path the TUI's `S`/`D` use, so
-/// the two front ends cannot disagree about what gets rewritten.
-fn set_status_command(all: &[Plan], values: &[String], note: Option<&str>) -> Result<()> {
-    let [selector, status_name] = values else {
+/// `--set-status <SLUG|PATH>... <STATUS>`: the command that writes. The
+/// splice itself is `plan::set_status_in_file`, the same path the TUI's `S`/`D`
+/// use, so the two front ends cannot disagree about what gets rewritten.
+///
+/// Every selector resolves before anything is written, so one typo in a list
+/// of five changes nothing. All the writes share one journal batch.
+fn set_status_command(
+    all: &[Plan],
+    values: &[String],
+    note: Option<&str>,
+    cwd: Option<&Path>,
+) -> Result<()> {
+    let Some((status_name, selectors)) = values.split_last() else {
         bail!("--set-status needs a plan (slug or path) and a status");
     };
-    let target = settable_status(status_name)?;
-    let plan = find_plan(all, selector)?;
-    let from = plan.status.label().to_string();
-    let today = Local::now().date_naive();
-    // Journal first (best-effort), then write: the entry has to describe the
-    // file *before* the edit.
-    let entry = journal::Entry::from_write(&journal::new_batch(), plan, &target, today, "cli");
-    let changed = crate::plan::set_status_with_note_in_file(&plan.path, &target, today, note)?;
-    if !changed {
-        emit(&format!(
-            "{} is already {}\n",
-            plan.rel_path,
-            target.label()
-        ));
-        return Ok(());
+    if selectors.is_empty() {
+        bail!("--set-status needs a plan (slug or path) and a status");
     }
-    journal_note(&entry);
-    emit(&format!(
-        "{}: {} -> {}\n",
-        plan.rel_path,
-        from,
-        target.label()
-    ));
-    Ok(())
+    let target = settable_status(status_name)?;
+
+    let mut targets: Vec<&Plan> = Vec::new();
+    let mut unresolved: Vec<String> = Vec::new();
+    for selector in selectors {
+        match find_plan(all, selector, cwd) {
+            Ok(plan) if !targets.iter().any(|t| t.path == plan.path) => targets.push(plan),
+            Ok(_) => {}
+            Err(err) => unresolved.push(err.to_string()),
+        }
+    }
+    match unresolved.len() {
+        0 => {}
+        1 if selectors.len() == 1 => bail!("{}", unresolved[0]),
+        _ => bail!("nothing written:\n{}", unresolved.join("\n")),
+    }
+
+    let today = Local::now().date_naive();
+    let batch = journal::new_batch();
+    let mut entries: Vec<journal::Entry> = Vec::new();
+    let mut out = String::new();
+    let mut failed: Vec<String> = Vec::new();
+    for plan in &targets {
+        // The entry has to describe the file *before* the edit.
+        let entry = journal::Entry::from_write(&batch, plan, &target, today, "cli");
+        match crate::plan::set_status_with_note_in_file(&plan.path, &target, today, note) {
+            Ok(true) => {
+                out.push_str(&format!(
+                    "{}: {} -> {}\n",
+                    plan.rel_path,
+                    plan.status.label(),
+                    target.label()
+                ));
+                entries.push(entry);
+            }
+            Ok(false) => {
+                out.push_str(&format!(
+                    "{} is already {}\n",
+                    plan.rel_path,
+                    target.label()
+                ));
+            }
+            Err(err) => failed.push(format!("{}: {err:#}", plan.rel_path)),
+        }
+    }
+    if !entries.is_empty()
+        && let Some(path) = journal::default_path()
+        && let Err(err) = journal::append(&path, &entries)
+    {
+        eprintln!("plans: status written but journal not updated: {err}");
+    }
+    emit(&out);
+    match failed.len() {
+        0 => Ok(()),
+        1 if targets.len() == 1 => bail!("{}", failed[0]),
+        n => bail!(
+            "{n} of {} plans not updated:\n{}",
+            targets.len(),
+            failed.join("\n")
+        ),
+    }
 }
 
 /// The `--sweep` age cutoff: its own value, then the config key, then 14.
@@ -1369,17 +1420,6 @@ fn lint_command(plans: &[&Plan], fix: bool, legacy: bool) -> Result<()> {
     Ok(())
 }
 
-/// Append one entry to the journal, warning on failure. Bookkeeping must never
-/// fail the edit that already happened.
-fn journal_note(entry: &journal::Entry) {
-    let Some(path) = journal::default_path() else {
-        return;
-    };
-    if let Err(err) = journal::append(&path, std::slice::from_ref(entry)) {
-        eprintln!("plans: status written but journal not updated: {err}");
-    }
-}
-
 /// `--history [N]`: the last N journal entries, oldest first.
 fn print_history(count: usize) -> Result<()> {
     let Some(path) = journal::default_path() else {
@@ -1435,10 +1475,22 @@ fn friendly_time(raw: &str) -> String {
         .unwrap_or_else(|_| raw.to_string())
 }
 
+/// The working directory, canonicalized so it compares with the scanner's
+/// canonical repo roots. `None` when it cannot be read.
+fn cwd() -> Option<PathBuf> {
+    let dir = std::env::current_dir().ok()?;
+    Some(dir.canonicalize().unwrap_or(dir))
+}
+
 /// Resolve a slug, a repo-relative path, an absolute path or a trailing path
 /// fragment to exactly one plan.
-fn find_plan<'a>(all: &'a [Plan], selector: &str) -> Result<&'a Plan> {
-    let matches: Vec<&Plan> = all
+///
+/// Two fallbacks, because agents hit both constantly: a slug without its
+/// `YYYY-MM-DD-` prefix (or with `.md`) matches when nothing matches
+/// exactly, and when several plans match, the one in the repo containing
+/// `cwd` wins (the innermost repo, for nested ones).
+fn find_plan<'a>(all: &'a [Plan], selector: &str, cwd: Option<&Path>) -> Result<&'a Plan> {
+    let mut matches: Vec<&Plan> = all
         .iter()
         .filter(|plan| {
             plan.slug == selector
@@ -1447,6 +1499,33 @@ fn find_plan<'a>(all: &'a [Plan], selector: &str) -> Result<&'a Plan> {
                 || plan.path.to_string_lossy().ends_with(selector)
         })
         .collect();
+    if matches.is_empty() {
+        let bare = selector.strip_suffix(".md").unwrap_or(selector);
+        matches = all
+            .iter()
+            .filter(|plan| plan.slug == bare || crate::plan::strip_date_prefix(&plan.slug) == bare)
+            .collect();
+    }
+    if matches.len() > 1
+        && let Some(cwd) = cwd
+    {
+        let depth = |plan: &Plan| plan.repo_root.components().count();
+        let deepest = matches
+            .iter()
+            .filter(|plan| cwd.starts_with(&plan.repo_root))
+            .map(|plan| depth(plan))
+            .max();
+        if let Some(deepest) = deepest {
+            let here: Vec<&Plan> = matches
+                .iter()
+                .copied()
+                .filter(|plan| cwd.starts_with(&plan.repo_root) && depth(plan) == deepest)
+                .collect();
+            if here.len() == 1 {
+                matches = here;
+            }
+        }
+    }
 
     match matches.len() {
         0 => bail!("no plan matches `{selector}`"),
@@ -1459,6 +1538,38 @@ fn find_plan<'a>(all: &'a [Plan], selector: &str) -> Result<&'a Plan> {
                 .join("\n");
             bail!("`{selector}` matches {} plans:\n{list}", matches.len())
         }
+    }
+}
+
+/// `plans list` / `plans ls` mean `plans --list`: agents type it as a
+/// subcommand, and clap would otherwise take `list` as the PATH to scan. Only
+/// the first argument, and only when no `list`/`ls` directory exists here.
+fn rewrite_list_alias(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    if let Some(first) = args.get(1)
+        && (first == "list" || first == "ls")
+        && !Path::new(first).exists()
+    {
+        args[1] = "--list".into();
+    }
+    args
+}
+
+/// `--set-status` takes any number of plans before the status, so a PATH
+/// written after it (`--set-status a done ~/src`) lands in its values. When
+/// the last value is a directory and the one before it is a status, move the
+/// directory back to PATH.
+fn move_trailing_path(cli: &mut Cli) {
+    let Some(values) = cli.set_status.as_mut() else {
+        return;
+    };
+    if values.len() < 3 || cli.path.is_some() || cli.here {
+        return;
+    }
+    let last = &values[values.len() - 1];
+    let status = &values[values.len() - 2];
+    if Status::named(last).is_none() && Status::named(status).is_some() && Path::new(last).is_dir()
+    {
+        cli.path = values.pop().map(PathBuf::from);
     }
 }
 
@@ -1576,14 +1687,16 @@ mod tests {
         let b = plan("b-other", Status::Done, "scratch", "2026-11-18", "Other");
         let all = vec![a, b];
 
-        assert_eq!(find_plan(&all, "a-widget").unwrap().slug, "a-widget");
+        assert_eq!(find_plan(&all, "a-widget", None).unwrap().slug, "a-widget");
         assert_eq!(
-            find_plan(&all, "docs/plans/b-other.md").unwrap().repo_name,
+            find_plan(&all, "docs/plans/b-other.md", None)
+                .unwrap()
+                .repo_name,
             "scratch"
         );
         // A trailing fragment of the absolute path finds the same plan.
         let fragment = format!("{}/a-widget.md", "dotfiles");
-        assert_eq!(find_plan(&all, &fragment).unwrap().slug, "a-widget");
+        assert_eq!(find_plan(&all, &fragment, None).unwrap().slug, "a-widget");
     }
 
     #[test]
@@ -1592,11 +1705,92 @@ mod tests {
             plan("same", Status::Wip, "one", "2026-11-19", "One"),
             plan("same", Status::Done, "two", "2026-11-19", "Two"),
         ];
-        let missing = find_plan(&all, "nope").unwrap_err().to_string();
+        let missing = find_plan(&all, "nope", None).unwrap_err().to_string();
         assert!(missing.contains("no plan matches"), "{missing}");
 
-        let ambiguous = find_plan(&all, "same").unwrap_err().to_string();
+        let ambiguous = find_plan(&all, "same", None).unwrap_err().to_string();
         assert!(ambiguous.contains("matches 2 plans"), "{ambiguous}");
+    }
+
+    #[test]
+    fn find_plan_accepts_a_slug_without_its_date() {
+        let all = vec![
+            plan(
+                "2026-12-03-tvos-pip",
+                Status::Uat,
+                "tv",
+                "2026-12-03",
+                "PiP",
+            ),
+            plan("2026-12-01-other", Status::Wip, "tv", "2026-12-01", "Other"),
+        ];
+        for selector in ["tvos-pip", "tvos-pip.md", "2026-12-03-tvos-pip"] {
+            assert_eq!(
+                find_plan(&all, selector, None).unwrap().slug,
+                "2026-12-03-tvos-pip",
+                "{selector}"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_slug_beats_dateless_match() {
+        let all = vec![
+            plan("widget", Status::Wip, "a", "2026-12-01", "Exact"),
+            plan("2026-12-01-widget", Status::Wip, "b", "2026-12-01", "Dated"),
+        ];
+        assert_eq!(find_plan(&all, "widget", None).unwrap().repo_name, "a");
+    }
+
+    #[test]
+    fn ambiguity_resolves_to_the_innermost_repo_under_cwd() {
+        let all = vec![
+            plan("same", Status::Wip, "one", "2026-11-19", "One"),
+            plan("same", Status::Wip, "two", "2026-11-19", "Two"),
+            plan("same", Status::Wip, "two/inner", "2026-11-19", "Inner"),
+        ];
+        let cwd = Path::new("/tmp/two/src");
+        assert_eq!(find_plan(&all, "same", Some(cwd)).unwrap().repo_name, "two");
+        let cwd = Path::new("/tmp/two/inner/docs");
+        assert_eq!(
+            find_plan(&all, "same", Some(cwd)).unwrap().repo_name,
+            "two/inner"
+        );
+        // Outside every matching repo: still ambiguous.
+        let err = find_plan(&all, "same", Some(Path::new("/elsewhere"))).unwrap_err();
+        assert!(err.to_string().contains("matches 3 plans"), "{err}");
+    }
+
+    #[test]
+    fn list_alias_rewrites_only_the_first_argument() {
+        let os = |v: &[&str]| v.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            rewrite_list_alias(os(&["plans", "list", "--here"])),
+            os(&["plans", "--list", "--here"])
+        );
+        assert_eq!(
+            rewrite_list_alias(os(&["plans", "ls"])),
+            os(&["plans", "--list"])
+        );
+        assert_eq!(
+            rewrite_list_alias(os(&["plans", "--handoff", "list"])),
+            os(&["plans", "--handoff", "list"])
+        );
+    }
+
+    #[test]
+    fn set_status_trailing_directory_moves_back_to_path() {
+        let dir = std::env::temp_dir();
+        let dir = dir.to_str().unwrap();
+        let mut cli = Cli::try_parse_from(["plans", "--set-status", "a", "done", dir]).unwrap();
+        move_trailing_path(&mut cli);
+        assert_eq!(cli.set_status.as_deref().unwrap(), ["a", "done"]);
+        assert_eq!(cli.path.as_deref(), Some(Path::new(dir)));
+
+        let mut cli = Cli::try_parse_from(["plans", "--set-status", "a", "b", "done"]).unwrap();
+        move_trailing_path(&mut cli);
+        assert_eq!(cli.set_status.as_deref().unwrap().len(), 3);
+        assert!(cli.path.is_none());
     }
 
     #[test]

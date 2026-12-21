@@ -68,12 +68,12 @@ detail pane and `"status_inferred": true` in JSON.
 ```
 plans                       the TUI, scanning every plans/ dir under ~/src
 plans --here                the current repo only
-plans --list                grouped plain text instead of the TUI
+plans --list                grouped plain text instead of the TUI (`plans list` works too)
 plans | cat                 stdout not a terminal (pipe, script): same as --list
 plans --json                every matching plan, for scripts
 plans --handoff <slug>      print one handoff prompt, never touching the clipboard
 plans --copy <slug>         the same, and copy it
-plans --set-status <slug> <status> [--status-note "step 2/3"]
+plans --set-status <slug>... <status> [--status-note "step 2/3"]
 plans --lint [--fix]        plan format drift, and the fixable half of it
 plans --stale [days]        TODO/WIP/UAT older than the cutoff
 plans --sweep [days]        UAT older than the cutoff, as "UAT by silence"
@@ -83,6 +83,13 @@ plans --history / --undo    the status journal, and rolling it back
 ```
 
 `plans --help` lists every flag and its default.
+
+A plan selector (`--set-status`, `--handoff`, `--copy`) is a slug, a
+repo-relative path, an absolute path or a trailing piece of one. The
+`YYYY-MM-DD-` date and `.md` can be left off when that still names one plan,
+and when a slug matches plans in several repos, the one in the repo you are
+in wins. `--set-status a b c done` sets several plans in one batch (one
+`--undo` reverts it) and writes nothing unless every plan resolves.
 
 `--set-status` also keeps the body's
 `**Status:** … | **Owner:** … | **Updated:** …` mirror line in sync: the status

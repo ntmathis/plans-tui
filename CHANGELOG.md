@@ -6,6 +6,23 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-21
+
+### Added
+
+- `--set-status` takes several plans before the status
+  (`--set-status a b c done`). Every plan must resolve before anything is
+  written, and the writes share one journal batch, so one `--undo` reverts
+  them.
+- `plans list` and `plans ls` mean `plans --list`.
+
+### Changed
+
+- Plan selectors (`--set-status`, `--handoff`, `--copy`) accept a slug
+  without its `YYYY-MM-DD-` date or with `.md`, as long as it names one plan.
+- When a selector matches plans in several repos, the plan in the repo
+  containing the current directory wins (the innermost repo, if nested).
+
 ## [0.2.0] - 2026-12-07
 
 ### Added
@@ -52,7 +69,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 First release.
 
-[Unreleased]: https://github.com/ntmathis/plans-tui/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/ntmathis/plans-tui/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/ntmathis/plans-tui/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ntmathis/plans-tui/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/ntmathis/plans-tui/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/ntmathis/plans-tui/releases/tag/v0.1.0
